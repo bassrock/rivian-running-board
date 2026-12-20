@@ -809,6 +809,7 @@ static struct {
 	uint32_t t_flood, t_doors, t_doors_end;
 	uint32_t burst_base, burst_n;     /* burst mode: 500 ms of door frames every 36 s, burst_n times */
 	uint8_t fl, fr;
+	int no_edges;                     /* the platform's edge capture sees nothing (EXTI pending not latched) */
 	uint32_t stops, edge_wakes, rtc_wakes;
 } W;
 
@@ -858,7 +859,7 @@ static uint8_t w_listen(uint32_t ms, uint32_t door0)
 	uint8_t edges = 0;
 	for (uint32_t i = 0; i < ms && app.door_frames == door0; i++) {
 		now++;
-		if (w_frames()) edges |= SL_PA0 | SL_CAN;
+		if (w_frames() && !W.no_edges) edges |= SL_PA0 | SL_CAN;
 	}
 	return edges;
 }
@@ -979,6 +980,17 @@ static void test_field_flood(void)
 	CHECK(ns + ssum <= ds && ns + ssum + 1 >= ds);   /* counts carried in side (the last ones still pending) */
 	CHECK(nw + wsum <= dw && nw + wsum + 1 >= dw);
 	printf("rate limit: %u sleeps / %u wakes -> %d SLEEP and %d WAKE records\n", ds, dw, ns, nw);
+	/* the same flood with an edge capture that never reports edges: received frames alone disarm the lines */
+	W.burst_n = 0; W.no_edges = 1;
+	W.t_doors_end = now + 1;
+	W.flood = 1; W.t_flood = now + 1;
+	uint32_t e1 = W.edge_wakes, sr1 = hwh.sleeps_run;
+	t_open = now + 200000;
+	W.fl = 2; W.t_doors = t_open; W.t_doors_end = 0xFFFFFFFFu;
+	wrun(201000);
+	CHECK_EQ(hwh.sleeps_run - sr1, 1);
+	CHECK(W.edge_wakes - e1 <= 1);
+	W.no_edges = 0;
 	/* a frame stamped after app.now (interrupt between the main loop's clock read and its use) */
 	wrun(1000);                                       /* doors continuous again (closed) */
 	uint32_t k0 = app.now;

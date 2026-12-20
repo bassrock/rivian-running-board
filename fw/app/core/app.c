@@ -711,20 +711,22 @@ static void adc_restart(void)
  * without a record (counted in `listens`). Worst-case latency to a door frame: about 1.2 s. */
 uint8_t app_sleep_run(const struct sleep_ops *o)
 {
-	uint32_t d0 = app.door_frames;
+	uint32_t d0 = app.door_frames, f0 = app.can.frames;
 	uint8_t busy = o->listen(SLEEP_PROBE_MS, d0);
 	if (app.door_frames != d0) { app_wake_begin(o->ms()); return WAKE_CAN; }   /* a door frame right now */
+	if (app.can.frames != f0) busy |= SL_PA0 | SL_CAN;
 	for (;;) {
 		uint8_t arm = (uint8_t)(~busy & (SL_PA0 | SL_CAN));
 		app.sleep_busy = (busy & SL_CAN) != 0;
 		uint8_t src = o->stop(arm & SL_CAN ? SLEEP_QUIET_PERIOD_MS : SLEEP_BUSY_PERIOD_MS, arm);
 		d0 = app.door_frames;
-		uint32_t f0 = app.can.frames;
+		f0 = app.can.frames;
 		uint8_t seen = o->listen(src == WAKE_RTC ? SLEEP_LISTEN_MS : SLEEP_EDGE_LISTEN_MS, d0);
 		if (app.door_frames != d0) return src;
 		app.listens++;
 		busy = seen;
-		if (app.can.frames != f0) busy |= SL_CAN;
+		/* frames heard: both lines count as busy even if the edge capture missed it (PA0 follows the bus) */
+		if (app.can.frames != f0) busy |= SL_PA0 | SL_CAN;
 	}
 }
 

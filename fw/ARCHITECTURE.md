@@ -294,7 +294,7 @@ checked in since the last feed. Never from an ISR. A hang therefore ends every m
 - Wake (stock): PA0 rising edge (EXTI0), or the RTC alarm on LSI about every 8 s, which feeds the IWDG.
 - **Sleep loop (1.0.4, `app_sleep_run`)**: a 20 ms edge probe before the first STOP, then STOP. A line (PA11
   CAN RX, PA0, which follows the bus on this board) is armed as a wake source only if it saw no edges in the
-  last probe/listen. Bus quiet: edge wake + RTC every 8 s. Bus busy without door frames: no edge wakes, RTC
+  last probe/listen and no frame was received meanwhile. Bus quiet: edge wake + RTC every 8 s. Bus busy without door frames: no edge wakes, RTC
   every 1 s. Every wake listens for door frames (150 ms after an RTC wake, 300 ms after an edge wake); a door
   frame a rule accepts ends the sleep, anything else goes back to STOP without a log record (`listens`
   counter) and updates the quiet/busy decision. Worst case from the first door frame to awake: about 1.2 s.
