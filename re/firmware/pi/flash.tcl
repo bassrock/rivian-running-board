@@ -18,3 +18,17 @@ proc wt_flash {img} {
   verify_image $img 0x08000000 bin
   echo "WT_FLASH_OK $img"
 }
+
+# Write an image at an offset (page aligned), erasing only the pages it covers; verify.
+# usage: wt_flash_at image.bin 0x08003000   (provisioning page 12, slot A 0x08003400, slot B 0x08010000, ...)
+proc wt_flash_at {img addr} {
+  flash probe 0
+  set off [expr {$addr - 0x08000000}]
+  if {$off < 0 || ($off % 1024) != 0} { error "address must be page aligned inside flash" }
+  set first [expr {$off / 1024}]
+  set pages [expr {([file size $img] + 1023) / 1024}]
+  safe_erase $first [expr {$first + $pages - 1}]
+  flash write_bank 0 $img $off
+  verify_image $img $addr bin
+  echo "WT_FLASH_OK $img @ $addr"
+}
