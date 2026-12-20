@@ -240,7 +240,7 @@ when any coil is on. Nothing else writes PA4–PA7 or PB15.
 | A door re-opening while out | cancels the pending retract | – |
 | Maximum run time | 2.6 s | 3.5 s |
 | Over-current cut | ADC above 2300 counts for more than 80 ms, ignoring the first 0.8 s | threshold may only go down, blanking may only shrink |
-| Moves per side | – | 6 per minute |
+| Deploys per side | 20 per minute | 24 per minute; retract is never rate-limited (replay of a real door session showed 6/min leaves a board out) |
 
 - A run that ends on the 2.6 s timer is a **normal end, not a fault**: in stock it ended 24 % of left and
   80 % of right moves (988/4117 and 2433/3059 [C]). What the motor does at the end stop (stall below the
