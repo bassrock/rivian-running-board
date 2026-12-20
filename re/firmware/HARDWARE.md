@@ -1,7 +1,7 @@
 # WT1075N hardware map (from stock application V09.01.53)
 
 Source: static analysis of `dump/wt1075n_stock_V09.01.53_gd32f103_128k.bin`, application at 0x08005000.
-Decompiled with Ghidra 12.1.4 headless (scratch work: `<local scratch>/re-app/`,
+Decompiled with Ghidra 12.1.4 headless (scratch work kept locally,
 `app3.c` = annotated pseudo-C, `app.dis` = linear disassembly).
 
 Tags: **[C]** confirmed in code (function address given), **[I]** inferred (reason given).

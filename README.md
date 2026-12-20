@@ -11,7 +11,7 @@ and update.
 
 ## Status
 
-Firmware **1.0.6** runs in a 2023 R1T and has been validated there:
+Firmware **1.0.6** runs in a 2023 Gen 1 Rivian and has been validated there:
 
 - automatic deploy / retract from the truck's CAN door signals (frame 0x245), listen-only;
 - control and configuration over Bluetooth (CLI, iOS app, Home Assistant);
@@ -49,7 +49,7 @@ truck is asleep.
 | BLE name | `WTTB…` (serial), service FFE0 | example in this repo: `WTTB01234567890` |
 | Stock CAN profile | Rivian entry: ID 0x245, 500 kbit/s, door bits in byte 2 | |
 | Motor type | 0 (current sensing only, no hall sensors) | |
-| Vehicle | Rivian R1T / R1S Gen 1 | validated in a 2023 R1T |
+| Vehicle | Rivian R1T / R1S Gen 1 | validated in a 2023 Gen 1 vehicle |
 
 If your box differs in any of these, stop after the backup and open an issue with what you found.
 

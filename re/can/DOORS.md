@@ -1,4 +1,4 @@
-# Door signals on the live passenger-footwell bus (2023 R1S Gen 1)
+# Door signals on the live passenger-footwell bus (2023 Gen 1)
 
 Captured 2026-12-19 with a CANable 2.0 on patched listen-only firmware (`re/canable2-fw`),
 using `re/tools/canlog.py`. Analysed with `re/tools/canbits.py`. Capture: `captures/cap3-live-doors.log`.
