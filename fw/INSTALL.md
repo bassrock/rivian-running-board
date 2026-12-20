@@ -1,40 +1,47 @@
-# Truck install and test checklist (open firmware 1.0.x)
+# Vehicle install checklist
 
-State of the box on the bench: our bootloader, slot A 1.0.2 and slot B 1.0.3 (both confirmed), the stock
-settings migrated (motor-reverse, door rules on 0x245, lifetime counters), mode `auto`. The device key is in
-`~/.config/wtctl/devices.json` on the Mac and on the Pi. `wtctl` is installed on the Mac (`~/.local/bin/wtctl`).
+Short version of [docs/GETTING_STARTED.md](../docs/GETTING_STARTED.md) sections 7–9, for a box that has
+already been backed up, provisioned and flashed over SWD.
 
 ## Before it leaves the bench
-1. CANable back to the listen-only firmware (it currently has stock, transmit-capable firmware from the
-   bench test): plug it into the Pi in DFU mode (hold BOOT), flash `canable2-b158aa7-dirty.bin`, check `V`
-   reports `LISTEN-ONLY-DIAG`.
-2. Unplug the SWD wires from P1 (especially VCC from the Pi's 3.3 V pin) and close the box.
 
-## In the truck
-3. Plug the box into its harness. It boots, sees 12 V and CAN, and is in `auto`.
-4. From the laptop next to the truck:
-   - `wtctl status`: CAN alive, ~2,600 frames/s, all four doors decode (closed = CLOSED, not INVALID), supply ~12–14 V.
-   - `wtctl health`: per-door rules have a small age, no checksum or counter failures.
-5. Doors: open and close each door (driver, passenger, rear left, rear right) a few times. The board on that side
-   deploys at once and retracts about 1 s after the doors on that side close. `wtctl log` shows a DOOR and
-   MOVE_START/MOVE_END for each.
-6. Sleep test (the old "step doesn't come out after the truck sat" problem): lock the truck and leave it until
-   it sleeps (15–30 min), come back, open a door. The board should deploy immediately. Then `wtctl log`: the
-   WAKE record shows the wake source (CAN edge expected) and the time to the first valid door frame.
-7. `wtctl can census`: shows whether 0x208 (vehicle speed) is on the kit's pair. If it is, the speed rule can be
-   enabled later with `wtctl config set speed.enabled=1`.
+1. `wtctl fw-info`: the running slot is confirmed. `wtctl status`: mode is what you expect (`auto`, or
+   `observe` for a cautious first drive), `no_12v` set (normal on 3.3 V).
+2. The stock backup (`stock.bin`, several matching readbacks) and `~/.config/wtctl/devices.json` (the key)
+   are stored somewhere other than the Pi.
+3. If you used a CAN adapter on the bench, make sure it is back on listen-only firmware before it goes near
+   the truck.
+4. Disconnect every SWD wire from P1 (VCC first: **never 3.3 V from the probe and 12 V together**), close
+   the box.
+
+## In the vehicle
+
+5. Plug the box into its harness. It boots from 12 V and listens to CAN.
+6. With the truck awake, nobody near the boards:
+   - `wtctl status`: CAN alive, frames/s in the thousands, all four doors decode (closed = CLOSED, not
+     INVALID), supply about 12–14 V, `no_12v` clear.
+   - `wtctl health`: each door rule has a small age and no checksum or counter failures.
+7. Doors: open and close each door (driver, passenger, rear left, rear right) a few times. The board on
+   that side deploys at once and retracts when the last door on that side closes. `wtctl log` shows `DOOR`
+   and `MOVE_START` / `MOVE_END` for each. If you started in `observe`, switch with `wtctl mode auto`.
+8. Sleep: lock the truck, wait until it sleeps (15–30 min), come back and open a door. The board deploys
+   about 1.6 s after the truck wakes its bus. `wtctl log` shows `SLEEP`, `WAKE` and `TIMELINE`;
+   `wtctl can timeline` shows the details.
+9. `wtctl can census`: if 0x208 (vehicle speed) is present, the optional speed rule can be enabled with
+   `wtctl config set speed.enabled=1`.
 
 ## If something is wrong
-- `wtctl mode observe`: decodes and logs everything but never moves a board. `wtctl mode disabled`: off.
-  `wtctl mode auto`: back to normal.
-- `wtctl log`, `wtctl health`, `wtctl can snapshot` (a frozen recording around any anomaly): send these over.
-- Firmware fixes go over Bluetooth: `wtctl ota wt-fw-<x.y.z>.zip` (about 15 s). An update that fails to
-  confirm rolls back by itself after 3 tries.
-- Back to stock: box out, Pi on SWD, `~/wt/restore.sh stock.bin` (verified stock image, sha256 1061c67f…).
 
-## Known open items
-- Wake-on-CAN is proven only in host tests; the truck test in step 6 is its first real check. If it misses, the
-  timer wake (every ~10 s, with a 150 ms CAN listen) still catches the doors, so the worst case is a few seconds.
-- The "longest silent episode" counter read 0 after a sleep/wake cycle in the simulator (diagnostic counter
-  only; fix with the next OTA).
-- Light bars (RS-485) and hall sensors are not supported in v1.
+- `wtctl mode observe` decodes and logs but never moves a board; `wtctl mode disabled` turns it off;
+  `wtctl mode auto` goes back to normal.
+- Collect `wtctl log`, `wtctl health`, `wtctl can snapshot` and `wtctl can timeline --raw`
+  ([docs/USAGE.md](../docs/USAGE.md#reading-the-black-box)).
+- Firmware fixes go over Bluetooth: `wtctl ota wt-fw-<x.y.z>.zip`. An update that is never confirmed rolls
+  back by itself after 3 tries.
+- Back to stock: box out, probe on SWD, `restore.sh stock.bin`
+  ([docs/GETTING_STARTED.md](../docs/GETTING_STARTED.md#12-restoring-stock)).
+
+## Not supported
+
+Light bars (RS-485) and hall-sensor motors are not supported in 1.0.x. There is no Bluetooth while the
+truck sleeps.

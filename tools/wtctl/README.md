@@ -23,11 +23,12 @@ pip install ./tools/wtctl          # add [qr] for QR codes, [test] for pytest
 Keys live in `~/.config/wtctl/devices.json` (`{"WTTB…": {"key": "hex32", "address": "…"}}`, mode 0600):
 
 ```
-wtctl keys add WTTB01234567890 0123456789abcdef0123456789abcdef --address 00:10:80:12:34:56 [--qr]
+wtctl -a 00:10:80:12:34:56 keys add WTTB01234567890 0123456789abcdef0123456789abcdef [--qr]
+wtctl keys add wt1:WTTB01234567890:0123456789abcdef0123456789abcdef   # the provisioning QR text
 wtctl keys list
 ```
 
-The key is chosen after HELLO from the serial the device reports, so `--address` can be a MAC, a macOS
+The key is chosen after HELLO from the serial the device reports, so `--address` (a global option, before the command) can be a MAC, a macOS
 UUID or the advertised name. `--key` overrides the store.
 
 ## Use
