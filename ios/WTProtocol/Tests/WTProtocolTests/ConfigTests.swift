@@ -22,7 +22,7 @@ import Testing
         #expect(b[96..<224].allSatisfy { $0 == 0 }) // unused rule slots
         // Speed rule: 0x208 byte 6 len 2 big-endian disabled scale 100, 500 / 1500.
         #expect(Array(b[224..<240]) == [0x08, 0x02, 6, 2, 1, 0, 100, 0, 0xF4, 0x01, 0xDC, 0x05, 0, 0, 0, 0])
-        #expect(b[240..<252].allSatisfy { $0 == 0 })
+        #expect(b[240..<252].allSatisfy { $0 == 0 }) // options + reserved
         #expect(u32(b, 252) == CRC32.checksum(b[0..<252]))
     }
 
@@ -35,13 +35,26 @@ import Testing
                                 checksum: 0, counterByte: 0, counterMask: 0, debounce: 0, enabled: false, timeoutMs: 1000))
         c.speed.enabled = true
         c.reserved[3] = 9
+        c.sleepDisabled = true
         let back = try ConfigBlob(bytes: c.encode())
         #expect(back == c)
         #expect(back.rules.count == 5)
         #expect(back.encode() == c.encode())
+        #expect(c.encode()[240] == 1)
     }
 
-    @Test func defaultsAreValid() { #expect(ConfigBlob.defaults.validate() == []) }
+    @Test func defaultsAreValid() {
+        #expect(ConfigBlob.defaults.validate() == [])
+        #expect(ConfigBlob.defaults.warnings() == [])
+    }
+
+    @Test func advisoryWarnings() {
+        var c = ConfigBlob.defaults
+        c.ocCounts = 3000
+        c.deadMs = 50
+        #expect(c.validate() == [])
+        #expect(c.warnings().map(\.field) == ["oc_counts", "dead_ms"])
+    }
 
     @Test func decodeChecks() {
         var b = ConfigBlob.defaults.encode()
@@ -65,6 +78,7 @@ import Testing
         #expect(issues { $0.silentOpenRetractS = 59 } == ["silent_open_retract_s"])
         #expect(issues { $0.silentOpenRetractS = 1801 } == ["silent_open_retract_s"])
         #expect(issues { $0.maxDeploysPerMin = 24 }.isEmpty)
+        #expect(issues { $0.options = 2 } == ["options"])
         #expect(issues { $0.maxDeploysPerMin = 25 } == ["max_deploys_per_min"])
         #expect(issues { $0.bitrateIdx = 3 } == ["bitrate"])
         #expect(issues { $0.rawMode = 4 } == ["mode"])
@@ -81,7 +95,6 @@ import Testing
         #expect(ruleIssues { $0.rawSide = 3 } == 1)
         #expect(ruleIssues { $0.valueOpen = 0x41 } == 1)
         #expect(ruleIssues { $0.valueClosed = $0.valueOpen } == 1)
-        #expect(ruleIssues { $0.mask = 0; $0.valueOpen = 0; $0.valueClosed = 0 } >= 1)
         #expect(ruleIssues { $0.byte = 8 } >= 1)
         #expect(ruleIssues { $0.canID = 0x800 } == 1)
         #expect(ruleIssues { $0.checksum = 2 } == 1)

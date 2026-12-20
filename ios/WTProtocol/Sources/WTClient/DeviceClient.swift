@@ -95,6 +95,7 @@ public actor DeviceClient {
     private var crypto: SessionCrypto?
     private var seq: UInt8 = 0
     private var consecutiveRejects = 0
+    private var lostDeviceFrames = 0
     private var needsResync = false
     private var readerTask: Task<Void, Never>?
     private var keepaliveTask: Task<Void, Never>?
@@ -211,10 +212,14 @@ public actor DeviceClient {
             return
         }
         guard var c = crypto else { return }
+        let previous = c.lastRx
         switch c.open(f) {
-        case .accepted:
+        case let .accepted(ctr):
             crypto = c
             consecutiveRejects = 0
+            // Gaps in the device counter are lost device frames; more than 16 per session → resync.
+            lostDeviceFrames += Int(ctr &- previous &- 1)
+            if lostDeviceFrames > 16 { needsResync = true }
             if (0xC0...0xCF).contains(f.type) { notify(f) } else { deliver(f) }
         case .rejected:
             rejectedTags += 1
@@ -318,6 +323,7 @@ public actor DeviceClient {
         crypto = nil
         needsResync = false
         consecutiveRejects = 0
+        lostDeviceFrames = 0
         decoder.reset()
         var lastError: ClientError = .timeout("HELLO")
         for _ in 0..<3 {
@@ -430,8 +436,13 @@ public actor DeviceClient {
         do {
             return try await exchangeLocked(req, allowResync: true).payload
         } catch let ClientError.device(_, code) where code == ErrorCode.auth.rawValue && needsResync {
+            // Zero-tag ERR(AUTH): the device lost our session. HELLO/AUTH and send once more.
             try await handshakeLocked()
-            return try await exchangeLocked(req, allowResync: true).payload
+            return try await exchangeLocked(req, allowResync: false).payload
+        } catch ClientError.timeout(_) where state.isReady {
+            // All retransmissions timed out and the session was restarted: send once more in the new
+            // session (the response cache is gone, so this may execute twice; app requests are idempotent).
+            return try await exchangeLocked(req, allowResync: false).payload
         }
     }
 
@@ -442,7 +453,8 @@ public actor DeviceClient {
         try await ensureSessionLocked()
         for req in reqs {
             guard var c = crypto else { throw ClientError.disconnected }
-            let frame = c.seal(type: req.type.rawValue, seq: 0, payload: try req.payload())
+            seq &+= 1 // DATA takes a seq like any request (same as wtctl), though nothing depends on it
+            let frame = c.seal(type: req.type.rawValue, seq: seq, payload: try req.payload())
             crypto = c
             try await transport.write(frame.wire())
         }
@@ -456,8 +468,13 @@ public actor DeviceClient {
         await lock()
         defer { unlock() }
         try await ensureSessionLocked()
-        let r = try await exchangeLocked(req, allowResync: false)
-        _ = try OkResponse(payload: r.payload)
+        do {
+            let r = try await exchangeLocked(req, allowResync: false)
+            _ = try OkResponse(payload: r.payload)
+        } catch ClientError.timeout(_) {
+            // The response can lose the race with the reset. Never re-send (BOOT in particular): reconnect
+            // and let the caller decide from HELLO mode / FW_INFO.
+        }
         return try await reconnectAfterResetLocked()
     }
 
@@ -467,8 +484,10 @@ public actor DeviceClient {
         state = .resetting
         try? await Task.sleep(for: timing.resetDelay)
         var lastError: Error = ClientError.timeout("reconnect")
-        for _ in 0..<timing.reconnectAttempts {
+        for attempt in 0..<timing.reconnectAttempts {
             if Task.isCancelled { throw ClientError.cancelled }
+            // Link up but device silent for two rounds: drop it and reconnect.
+            if attempt > 0, attempt % 2 == 0, await transport.isConnected { await transport.disconnect() }
             do {
                 if !(await transport.isConnected) { try await transport.connect() }
                 try await handshakeLocked()

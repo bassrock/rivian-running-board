@@ -116,7 +116,16 @@ public struct ConfigBlob: Equatable, Sendable {
     /// Active rules; `n_rules` = count. Unused slots are written as zeros.
     public var rules: [DoorRule] = ConfigBlob.defaultRules
     public var speed = SpeedRule()
-    public var reserved: [UInt8] = Array(repeating: 0, count: 12)
+    /// Byte 240: bit0 = sleep disabled; other bits must be 0.
+    public var options: UInt8 = 0
+    public var reserved: [UInt8] = Array(repeating: 0, count: 11)
+
+    public static let optionSleepDisabled: UInt8 = 0x01
+
+    public var sleepDisabled: Bool {
+        get { options & Self.optionSleepDisabled != 0 }
+        set { options = newValue ? options | Self.optionSleepDisabled : options & ~Self.optionSleepDisabled }
+    }
 
     public init() {}
 
@@ -147,7 +156,8 @@ public struct ConfigBlob: Equatable, Sendable {
             if i < rules.count { rules[i].write(&w) } else { w.zeros(16) }
         }
         speed.write(&w)
-        w.fixed(reserved, count: 12)
+        w.u8(options)
+        w.fixed(reserved, count: 11)
         precondition(w.bytes.count == Self.crcOffset)
         return w.bytes
     }
@@ -187,58 +197,65 @@ public struct ConfigBlob: Equatable, Sendable {
         for _ in 0..<Self.maxRules { all.append(try DoorRule(reader: &r)) }
         rules = Array(all.prefix(min(n, Self.maxRules)))
         speed = try SpeedRule(reader: &r)
-        reserved = try r.raw(12)
+        options = try r.u8()
+        reserved = try r.raw(11)
     }
 
     // MARK: Validation
 
-    /// Client-side range checks run before CFG_COMMIT. The device repeats its own checks (reason 2 = range).
-    /// Limits written in the spec are enforced exactly; the others are sanity bounds (see ios/SPEC_NOTES.md).
+    /// Errors that block CFG_COMMIT on the client: the limits written in the spec plus structural rule checks
+    /// (values the firmware could not interpret). The device repeats its own checks (reason 2 = range).
     public func validate() -> [ConfigIssue] {
         var issues: [ConfigIssue] = []
         func check(_ ok: Bool, _ field: String, _ msg: String) { if !ok { issues.append(ConfigIssue(field, msg)) } }
 
         check(OperatingMode(rawValue: rawMode) != nil, "mode", "must be 0–3")
         check(bitrateIdx <= 2, "bitrate", "must be 500k, 250k or 125k")
-        check((100...10000).contains(dwellMs), "dwell_ms", "100–10000 ms")
-        check((500...Self.maxRunHardLimitMs).contains(maxRunMs), "max_run_ms", "500–3500 ms (hard max 3500)")
-        check((1...4095).contains(ocCounts), "oc_counts", "1–4095 ADC counts")
-        check((1...1000).contains(ocHoldMs), "oc_hold_ms", "1–1000 ms")
-        check(ocBlankMs < maxRunMs, "oc_blank_ms", "must be shorter than max_run_ms")
-        check((50...2000).contains(deadMs), "dead_ms", "50–2000 ms")
-        check((1...4095).contains(weldCounts), "weld_counts", "1–4095 ADC counts")
-        check((80...160).contains(minSupplyDv), "min_supply_dv", "8.0–16.0 V")
-        check((200...60000).contains(silentMs), "silent_ms", "200–60000 ms")
+        check(maxRunMs <= Self.maxRunHardLimitMs, "max_run_ms", "hard maximum is 3500 ms")
         check((60...1800).contains(silentOpenRetractS), "silent_open_retract_s", "60–1800 s")
-        check((1...24).contains(maxDeploysPerMin), "max_deploys_per_min", "1–24")
-        check(retractDelayMs <= 10000, "retract_delay_ms", "0–10000 ms")
+        check(maxDeploysPerMin <= 24, "max_deploys_per_min", "at most 24")
         check(rules.count <= Self.maxRules, "rules", "at most 12 rules")
-        check(reserved.count == 12, "reserved", "must be 12 bytes")
+        check(options & ~Self.optionSleepDisabled == 0, "options", "only bit 0 (sleep disabled) may be set")
+        check(reserved.count == 11, "reserved", "must be 11 bytes")
 
         for (i, r) in rules.prefix(Self.maxRules).enumerated() {
             let f = "rule \(i + 1)"
             check(r.canID <= 0x7FF, f, "CAN id must be 11-bit (≤ 0x7FF)")
             check(r.byte <= 7, f, "byte must be 0–7")
-            check(r.mask != 0, f, "mask must not be 0")
             check(r.valueOpen & ~r.mask == 0, f, "open value has bits outside the mask")
             check(r.valueClosed & ~r.mask == 0, f, "closed value has bits outside the mask")
             check(r.valueOpen != r.valueClosed, f, "open and closed values must differ")
             check(r.rawSide <= 2, f, "side must be L, R or none")
             check(r.checksum <= 1, f, "checksum must be none or Rivian CRC-8")
             check(r.counterByte <= 7, f, "counter byte must be 0–7")
-            check(r.counterMask == 0 || r.counterByte != r.byte || r.counterMask & r.mask == 0, f,
-                  "counter bits overlap the door bits")
-            check(r.checksum == 0 || r.byte != 0, f, "byte 0 holds the checksum")
-            check(r.debounce <= 50, f, "debounce 0–50 frames")
-            check((50...10000).contains(r.timeoutMs), f, "timeout 50–10000 ms")
         }
 
         check(speed.canID <= 0x7FF, "speed rule", "CAN id must be 11-bit")
         check(speed.length == 1 || speed.length == 2, "speed rule", "length must be 1 or 2")
         check(Int(speed.byte) + Int(speed.length) <= 8, "speed rule", "byte + length must fit in 8 data bytes")
-        check(speed.scaleX100 > 0 || !speed.enabled, "speed rule", "scale must be > 0 when enabled")
-        check(speed.deployMaxKphX100 <= speed.retractAboveKphX100, "speed rule", "deploy max must be ≤ retract-above speed")
         return issues
+    }
+
+    /// Advisory limits (ARCHITECTURE.md section 5, same table as `wtctl`): shown as warnings, not enforced.
+    public func warnings() -> [ConfigIssue] {
+        var w: [ConfigIssue] = []
+        func adv(_ ok: Bool, _ field: String, _ msg: String) { if !ok { w.append(ConfigIssue(field, msg)) } }
+        adv(dwellMs <= 10000, "dwell_ms", "more than 10 s")
+        adv((1...2300).contains(ocCounts), "oc_counts", "stock threshold is 2300; it should only go down")
+        adv(ocBlankMs <= 800, "oc_blank_ms", "stock blanking is 800 ms; it should only shrink")
+        adv(deadMs >= 200, "dead_ms", "relay dead time below 200 ms")
+        adv(maxRunMs >= 100, "max_run_ms", "below 100 ms the board cannot move")
+        adv(maxDeploysPerMin >= 1, "max_deploys_per_min", "0 blocks every deploy")
+        for (i, r) in rules.prefix(Self.maxRules).enumerated() where r.enabled {
+            adv(r.mask != 0, "rule \(i + 1)", "mask is 0")
+            adv(r.checksum == 0 || r.byte != 0, "rule \(i + 1)", "byte 0 holds the checksum")
+            adv(r.counterMask == 0 || r.counterByte != r.byte || r.counterMask & r.mask == 0, "rule \(i + 1)",
+                "counter bits overlap the door bits")
+        }
+        adv(!speed.enabled || speed.scaleX100 > 0, "speed rule", "scale is 0")
+        adv(!speed.enabled || speed.deployMaxKphX100 <= speed.retractAboveKphX100, "speed rule",
+            "deploy-max speed above retract-above speed")
+        return w
     }
 
     public var isValid: Bool { validate().isEmpty }

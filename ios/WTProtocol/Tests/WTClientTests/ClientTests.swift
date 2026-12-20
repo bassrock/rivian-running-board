@@ -61,9 +61,12 @@ func makeClient(key: DeviceKey = testKey, options: DemoDevice.Options = .init())
         try await client.connect()
         let gen = await client.sessionGeneration
         await device.setFaults(dropResponses: 4) // original + 3 retransmissions all lost
+        _ = try await client.status()             // → HELLO/AUTH, then sent once more in the new session
+        #expect(await client.sessionGeneration == gen + 1)
+        await device.setFaults(dropResponses: 1000) // device stays silent: the request fails
         await #expect(throws: ClientError.self) { try await client.status() }
-        #expect(await client.sessionGeneration == gen + 1) // HELLO/AUTH again
-        _ = try await client.status()
+        await device.setFaults()
+        _ = try await client.status()                // next request reconnects
     }
 
     @Test func deviceSessionLossRecoversViaZeroTagErr() async throws {

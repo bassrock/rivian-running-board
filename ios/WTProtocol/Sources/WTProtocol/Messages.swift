@@ -437,6 +437,7 @@ public struct FwInfo: WirePayload {
     /// nil when the bootloader answers (0xFF).
     public var runningSlot: Slot? { Slot(rawValue: rawRunningSlot) }
     public var inBootloader: Bool { rawRunningSlot == 0xFF }
+    public var reset: ResetReason? { ResetReason(rawValue: resetReason) }
     public subscript(slot: Slot) -> SlotInfo { slot == .a ? slotA : slotB }
 
     public init(runningSlot: Slot?, bootVersion: FirmwareVersion, slotA: SlotInfo, slotB: SlotInfo,
@@ -516,6 +517,16 @@ public struct StatusFlags: OptionSet, Sendable {
     public static let imageUnconfirmed = StatusFlags(rawValue: 1 << 4)
     public static let speedValid = StatusFlags(rawValue: 1 << 5)
     public static let sessionAuth = StatusFlags(rawValue: 1 << 6)
+    /// Supply < 1.0 V: board fed from the 3.3 V debug header (bench).
+    public static let no12V = StatusFlags(rawValue: 1 << 7)
+}
+
+/// FW_INFO `reset_reason`.
+public enum ResetReason: UInt8, Sendable {
+    case unknown = 0, powerOn, resetPin, software, independentWatchdog, windowWatchdog, lowPower
+    public var name: String {
+        ["Unknown", "Power-on / brown-out", "Reset pin", "Software", "Watchdog (IWDG)", "Watchdog (WWDG)", "Low-power"][Int(rawValue)]
+    }
 }
 
 /// `struct status` v1 (64 B, append-only).

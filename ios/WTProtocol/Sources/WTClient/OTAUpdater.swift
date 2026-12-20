@@ -155,7 +155,15 @@ public struct OTAUpdater: Sendable {
         var failures = 0
         while true {
             try await client.sendUnanswered(toSend)
-            let r = try await client.pageEnd(page: UInt16(page), crc32: crc)
+            let r: PageEndResponse
+            do {
+                r = try await client.pageEnd(page: UInt16(page), crc32: crc)
+            } catch let e as ClientError where e.errorCode == .busy || e.errorCode == .state {
+                failures += 1
+                if failures >= 5 { throw OTAError.pageFailed(page: page, reason: "\(e)") }
+                toSend = frags
+                continue
+            }
             switch r.status {
             case .ok:
                 return
