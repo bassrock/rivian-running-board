@@ -121,7 +121,7 @@ def default_rules():
 def default_config():
     return dict(magic=CFG_MAGIC, version=CFG_VERSION, size=CFG_SIZE, mode=MODES["auto"], bitrate_idx=0,
                 dwell_ms=1000, max_run_ms=2600, oc_counts=2300, oc_hold_ms=80, oc_blank_ms=800, dead_ms=200,
-                weld_counts=600, min_supply_dv=105, silent_ms=2000, silent_open_retract_s=300,
+                weld_counts=600, min_supply_dv=105, silent_ms=2000, silent_open_retract_s=1800,
                 max_deploys_per_min=20, n_rules=4, retract_delay_ms=0, rules=default_rules(),
                 speed=dict(id=0x208, byte=6, len=2, big_endian=1, enabled=0, scale_x100=100,
                            deploy_max_kph_x100=500, retract_above_kph_x100=1500),
@@ -193,7 +193,8 @@ def validate_config(blob):
     rng("weld_counts", 100, 4095)
     rng("min_supply_dv", 90, 150)
     rng("silent_ms", 500, 10000)
-    rng("silent_open_retract_s", 60, 1800)
+    if c["silent_open_retract_s"] != 0:      # 0 = never
+        rng("silent_open_retract_s", 300, 7200)
     rng("max_deploys_per_min", 1, 24)
     need(c["n_rules"] <= CFG_MAX_RULES, f"n_rules {c['n_rules']} > {CFG_MAX_RULES}")
     rng("retract_delay_ms", 0, 10000)
@@ -211,7 +212,7 @@ def validate_config(blob):
     need(sp["len"] in (1, 2), f"speed rule len {sp['len']} not 1 or 2")
     need(sp["byte"] + sp["len"] <= 8, "speed rule field past byte 7")
     need(sp["big_endian"] <= 1 and sp["enabled"] <= 1, "speed rule big_endian/enabled not 0/1")
-    need(c["options"] & ~1 == 0, f"options 0x{c['options']:02x}: only bit0 is defined")
+    need(c["options"] & ~3 == 0, f"options 0x{c['options']:02x}: only bits 0-1 are defined")
     return errs
 
 

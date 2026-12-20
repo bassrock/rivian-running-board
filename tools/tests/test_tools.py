@@ -80,7 +80,7 @@ class TestImages(unittest.TestCase):
         self.assertEqual(b[8:10], (1000).to_bytes(2, "little"))
         self.assertEqual(b[10:12], (2600).to_bytes(2, "little"))
         self.assertEqual(b[12:14], (2300).to_bytes(2, "little"))
-        self.assertEqual(b[26:28], (300).to_bytes(2, "little"))
+        self.assertEqual(b[26:28], (1800).to_bytes(2, "little"))
         self.assertEqual(b[28:32], bytes([20, 4, 0, 0]))
         self.assertEqual(b[32:48], bytes([0x45, 0x02, 2, 0xC0, 0x40, 0x80, 0, 1, 1, 0x0F, 2, 1, 0xF4, 0x01, 0, 0]))
         self.assertEqual(b[32 + 16 + 3], 0x30)                               # rule 1 (FR) mask
@@ -101,11 +101,12 @@ class TestImages(unittest.TestCase):
                 struct.pack_into("<I", b, 252, wtimage.crc32(b[:252]))
             return wtimage.validate_config(b)
         self.assertEqual(mutate(6, 3), [])
-        for off, val, fmt in ((6, 4, "B"), (7, 3, "B"), (10, 3501, "H"), (26, 59, "H"), (26, 1801, "H"),
+        for off, val, fmt in ((6, 4, "B"), (7, 3, "B"), (10, 3501, "H"), (26, 299, "H"), (26, 7201, "H"),
                               (28, 25, "B"), (29, 13, "B"), (32 + 6, 3, "B"), (32 + 7, 2, "B"), (227, 3, "B"),
-                              (240, 2, "B")):
+                              (240, 4, "B")):
             self.assertTrue(mutate(off, val, fmt), (off, val))
         self.assertEqual(mutate(240, 1), [])
+        self.assertEqual(mutate(240, 3), [])
         self.assertEqual(mutate(32 + 16 * 5 + 6, 9), [])                    # rule beyond n_rules not checked
         self.assertEqual(mutate(10, 2000, "H", fix_crc=False), ["bad crc32"])
         self.assertEqual(mutate(0, 0x4644, "H"), ["bad magic/version/size"])

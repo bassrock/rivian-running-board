@@ -11,28 +11,33 @@ static struct motor m;
 static struct motor_cfg cfg;
 static struct motor_in in;
 
-static void reset(void)
+static void run(uint32_t ms) { for (uint32_t i = 0; i < ms; i++) { motor_step(&m, &in); in.now++; } }
+/* Fresh motor with both doors closed: the first valid reading retracts both sides (boot recovery, as stock);
+ * returns once both are RETRACTED. */
+static void reset_cfg(void)
 {
-	motor_default_cfg(&cfg); motor_init(&m, &cfg);
+	motor_init(&m, &cfg);
 	memset(&in, 0, sizeof in);
 	in.now = 1000; in.can_alive = true; in.supply_dv = 130;
 	in.door[0] = in.door[1] = DOOR_CLOSED;
+	run(2900);   /* 2600 ms run + 200 ms dead time + margin */
 }
-static void run(uint32_t ms) { for (uint32_t i = 0; i < ms; i++) { motor_step(&m, &in); in.now++; } }
+static void reset(void) { motor_default_cfg(&cfg); reset_cfg(); }
 static void door(int s, uint8_t v) { in.door[s] = v; }
 static void cmd(int s, uint8_t c) { in.cmd[s] = c; run(1); }
 
 static void deploy_retract_cycle(void)
 {
 	reset(); run(10);
-	CHECK(m.s[0].st == M_UNKNOWN && m.s[0].coil == COIL_OFF); /* no move at boot */
+	CHECK(m.s[0].st == M_RETRACTED && m.s[0].runs == 1 && m.s[0].cause == CAUSE_BOOT); /* boot retract */
 	door(0, DOOR_OPEN); run(5);
 	CHECK(m.s[0].coil == COIL_DEPLOY);
 	run(2600); CHECK(m.s[0].st == M_DEPLOYED && m.s[0].last_end == END_TIMER);
 	door(0, DOOR_CLOSED); run(150); CHECK(m.s[0].coil == COIL_OFF); /* 200 ms dead time after every stop */
 	run(60); CHECK(m.s[0].coil == COIL_RETRACT);
 	run(2600); CHECK(m.s[0].st == M_RETRACTED);
-	CHECK(m.s[1].runs == 0); /* other side untouched */
+	CHECK(m.s[0].cause == CAUSE_DOOR);
+	CHECK(m.s[1].runs == 1); /* other side: only its boot retract */
 }
 
 static void dwell(void)
@@ -94,19 +99,61 @@ static void can_silent(void)
 	reset(); run(10); door(0, DOOR_OPEN); run(2700);
 	in.can_alive = false; door(0, DOOR_INVALID); run(10);
 	CHECK(m.s[0].coil == COIL_OFF);              /* last seen open: stays out */
-	run(299000); CHECK(m.s[0].coil == COIL_OFF);
-	run(1100); CHECK(m.s[0].coil == COIL_RETRACT); /* after 5 min: retract once */
+	run(300000); CHECK(m.s[0].coil == COIL_OFF);  /* no longer the stock 5 min */
+	run(1490000); CHECK(m.s[0].coil == COIL_OFF);
+	run(11000); CHECK(m.s[0].coil == COIL_RETRACT); /* after the 30 min fallback: retract once */
+	CHECK(m.s[0].cause == CAUSE_SILENT);
 	run(2700); CHECK(m.s[0].st == M_RETRACTED);
-	run(60000); CHECK(m.s[0].runs == 2);          /* no further moves */
+	run(60000); CHECK(m.s[0].runs == 3);          /* boot, deploy, fallback; no further moves */
+	/* fallback 0 = never; the bus coming back with the door closed retracts it */
+	cfg.silent_open_retract_ms = 0; reset_cfg();
+	door(0, DOOR_OPEN); run(2700); CHECK(m.s[0].st == M_DEPLOYED);
+	in.can_alive = false; door(0, DOOR_INVALID); run(4000000);
+	CHECK(m.s[0].coil == COIL_OFF && m.s[0].st == M_DEPLOYED);
+	in.can_alive = true; door(0, DOOR_CLOSED); run(1100);
+	CHECK(m.s[0].coil == COIL_RETRACT && m.s[0].cause == CAUSE_DOOR);
+	/* bus back with the door still open: stays out */
+	reset(); door(0, DOOR_OPEN); run(2700);
+	in.can_alive = false; door(0, DOOR_INVALID); run(600000);
+	in.can_alive = true; door(0, DOOR_OPEN); run(5000);
+	CHECK(m.s[0].st == M_DEPLOYED && m.s[0].runs == 2);
 	/* manual mode with bus silent */
 	reset(); run(10); in.can_alive = false; door(1, DOOR_INVALID);
 	m.s[1].st = M_DEPLOYED; m.s[1].last_door = DOOR_CLOSED; run(10);
 	CHECK(m.s[1].coil == COIL_RETRACT);
 }
 
+static void boot_first_reading(void)
+{
+	/* fresh boot, driver door already open: deploys (stock behaviour), passenger closed: retracts */
+	motor_default_cfg(&cfg); motor_init(&m, &cfg);
+	memset(&in, 0, sizeof in);
+	in.now = 1000; in.can_alive = true; in.supply_dv = 130;
+	run(500); CHECK(m.s[0].coil == COIL_OFF && m.s[1].coil == COIL_OFF);   /* no valid reading yet */
+	door(0, DOOR_OPEN); door(1, DOOR_CLOSED); run(2);
+	CHECK(m.s[0].coil == COIL_DEPLOY && m.s[0].cause == CAUSE_BOOT);
+	CHECK(m.s[1].coil == COIL_RETRACT && m.s[1].cause == CAUSE_BOOT);
+	run(2700); CHECK(m.s[0].st == M_DEPLOYED && m.s[1].st == M_RETRACTED);
+	run(10000); CHECK(m.s[0].runs == 1 && m.s[1].runs == 1);              /* once */
+	/* restored after a reset (handoff): end stop + door value; the same reading is no event */
+	motor_init(&m, &cfg);
+	motor_restore(&m, 0, M_DEPLOYED, DOOR_OPEN);
+	motor_restore(&m, 1, M_RETRACTED, DOOR_CLOSED);
+	run(3000); CHECK(m.s[0].runs == 0 && m.s[1].runs == 0);
+	door(0, DOOR_CLOSED); run(1100); CHECK(m.s[0].coil == COIL_RETRACT && m.s[0].cause == CAUSE_DOOR);
+	/* a mid-travel state is not restored: the first reading acts */
+	motor_init(&m, &cfg);
+	motor_restore(&m, 0, M_DEPLOYING, DOOR_OPEN);
+	CHECK(m.s[0].st == M_UNKNOWN && m.s[0].last_door == DOOR_INVALID);
+	door(0, DOOR_OPEN); run(2); CHECK(m.s[0].coil == COIL_DEPLOY);
+	/* commands and reversals carry their cause */
+	reset(); cmd(1, CMD_DEPLOY); CHECK(m.s[1].cause == CAUSE_CMD);
+	run(300); cmd(1, CMD_RETRACT); run(250); CHECK(m.s[1].coil == COIL_RETRACT && m.s[1].cause == CAUSE_REVERSE);
+}
+
 static void rate_limit_never_blocks_retract(void)
 {
-	reset(); cfg.max_moves_per_min = 2; motor_init(&m, &cfg); run(10);
+	motor_default_cfg(&cfg); cfg.max_moves_per_min = 2; reset_cfg(); run(10);
 	for (int k = 0; k < 3; k++) { door(0, DOOR_OPEN); run(3000); door(0, DOOR_CLOSED); run(3000); }
 	CHECK(m.s[0].st == M_RETRACTED);
 	door(0, DOOR_OPEN); run(100); CHECK(m.s[0].coil == COIL_OFF && m.s[0].fault == F_RATE);
@@ -130,12 +177,13 @@ static void manual(void)
 	run(100); cmd(0, CMD_STOP); CHECK(m.s[0].coil == COIL_OFF && m.s[0].st == M_UNKNOWN);
 	cmd(1, CMD_RETRACT); CHECK(m.s[1].coil == COIL_RETRACT);
 	cfg.max_run_ms = 9999; motor_init(&m, &cfg); CHECK(m.cfg.max_run_ms == 3500);
+	motor_default_cfg(&cfg); CHECK(cfg.silent_open_retract_ms == 1800000);
 }
 
 int main(void)
 {
 	deploy_retract_cycle(); dwell(); overcurrent(); reverse_dead_time(); inhibit_and_supply();
-	can_silent(); rate_limit_never_blocks_retract(); weld(); manual();
+	can_silent(); boot_first_reading(); rate_limit_never_blocks_retract(); weld(); manual();
 	printf(fails ? "%d FAILED\n" : "all motor tests passed\n", fails);
 	return fails != 0;
 }

@@ -8,6 +8,7 @@
 #define CFG_MAGIC    0x4643
 #define CFG_VERSION  1
 #define CFG_OPT_NO_SLEEP 0x01
+#define CFG_OPT_BENCH_SLEEP 0x02   /* sleep even without 12 V (bench test of the sleep/wake path) */
 
 enum cfg_reason { CFG_OK = 0, CFG_BAD_CRC = 1, CFG_BAD_RANGE = 2, CFG_BAD_FLASH = 3 };
 enum app_mode { MODE_AUTO = 0, MODE_MANUAL = 1, MODE_OBSERVE = 2, MODE_DISABLED = 3 };

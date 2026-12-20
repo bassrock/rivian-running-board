@@ -38,12 +38,16 @@ void doors_feed(struct doors *d, uint32_t now, uint16_t id, const uint8_t *data,
 		struct door_state *s = &d->st[i];
 		if (!r->enabled || r->id != id || r->byte >= len) continue;
 		s->frames++;
+		if (s->seen && now - s->last_ms > r->timeout_ms) {   /* after a gap: start over */
+			s->val = DOOR_INVALID; s->cand = DOOR_INVALID; s->cand_n = 0; s->have_ctr = 0;
+		}
 		if (!csum_ok(r->csum, id, data, len)) { s->csum_fail++; continue; }
 		if (r->ctr_mask) {
 			uint8_t c = data[r->ctr_byte] & r->ctr_mask;
 			if (s->have_ctr && c == s->last_ctr) { s->ctr_fail++; continue; } /* stale/repeated */
 			s->last_ctr = c; s->have_ctr = 1;
 		}
+		s->raw = data[r->byte];
 		uint8_t f = data[r->byte] & r->mask;
 		uint8_t v = f == r->v_open ? DOOR_OPEN : f == r->v_closed ? DOOR_CLOSED : DOOR_INVALID;
 		if (v == s->cand) { if (s->cand_n < 255) s->cand_n++; }

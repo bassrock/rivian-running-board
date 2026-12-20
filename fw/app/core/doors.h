@@ -3,7 +3,9 @@
  * Configurable CAN door decoding (ARCHITECTURE.md section 6).
  * A rule extracts a field (byte & mask) from one CAN ID and compares it with open/closed values.
  * A frame is used only if its checksum passes and its counter advanced; a value must hold for
- * `debounce` consecutive frames; a signal older than `timeout_ms` is invalid.
+ * `debounce` consecutive frames; a signal older than `timeout_ms` is invalid. After such a gap (bus lost,
+ * sleep) the rule starts over: any counter value is accepted once and the value must be debounced again,
+ * so a value from before the gap is never reported as current.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -31,6 +33,7 @@ struct door_state {
 	uint8_t last_ctr, have_ctr;
 	uint32_t last_ms;       /* time of last accepted frame */
 	uint8_t seen;
+	uint8_t raw;             /* data[byte] of the last accepted frame (diagnostics) */
 	uint32_t csum_fail, ctr_fail, frames;
 };
 

@@ -8,7 +8,7 @@ void motor_default_cfg(struct motor_cfg *c)
 {
 	*c = (struct motor_cfg){ .dwell_ms = 1000, .max_run_ms = 2600, .oc_counts = 2300, .oc_hold_ms = 80,
 		.oc_blank_ms = 800, .dead_ms = 200, .weld_counts = 600, .min_supply_dv = 105,
-		.silent_ms = 2000, .silent_open_retract_ms = 300000, .max_moves_per_min = 20, .auto_enabled = 1 };
+		.silent_ms = 2000, .silent_open_retract_ms = 1800000, .max_moves_per_min = 20, .auto_enabled = 1 };
 }
 
 void motor_clamp_cfg(struct motor_cfg *c)
@@ -35,6 +35,14 @@ void motor_set_cfg(struct motor *m, const struct motor_cfg *c)
 {
 	m->cfg = *c;
 	motor_clamp_cfg(&m->cfg);
+}
+
+void motor_restore(struct motor *m, int side, uint8_t st, uint8_t last_door)
+{
+	struct side_ctl *s = &m->s[side];
+	if ((st != M_DEPLOYED && st != M_RETRACTED) || (last_door != DOOR_OPEN && last_door != DOOR_CLOSED)) return;
+	s->st = st;
+	s->last_door = last_door;
 }
 
 const char *mstate_name(uint8_t st)
@@ -78,13 +86,14 @@ static bool rate_ok(const struct motor *m, const struct side_ctl *s, uint32_t no
 	return n < m->cfg.max_moves_per_min;
 }
 
-static bool try_start(struct motor *m, struct side_ctl *s, const struct motor_in *in, uint8_t dir)
+static bool try_start(struct motor *m, struct side_ctl *s, const struct motor_in *in, uint8_t dir, uint8_t cause)
 {
 	if (in->inhibit) return false;
-	if (in->now - s->t_stop < m->cfg.dead_ms && s->runs) { s->pending = dir; return false; }
+	if (in->now - s->t_stop < m->cfg.dead_ms && s->runs) { s->pending = dir; s->pending_cause = cause; return false; }
 	if (in->supply_dv < m->cfg.min_supply_dv) return false;
 	if (dir == COIL_DEPLOY && !rate_ok(m, s, in->now)) { s->fault = F_RATE; return false; }
 	s->pending = COIL_OFF;
+	s->cause = cause;
 	s->coil = dir;
 	s->t_start = in->now;
 	s->oc_since = 0;
@@ -106,8 +115,10 @@ static void step_side(struct motor *m, struct motor_in *in, int i)
 	uint8_t cmd = in->cmd[i];
 	in->cmd[i] = CMD_NONE;
 	bool autoable = c->auto_enabled && in->can_alive;
-	/* An event is a change between two valid readings; the first reading after boot is not one. */
-	bool event = door != DOOR_INVALID && s->last_door != DOOR_INVALID && door != s->last_door;
+	/* An event is a change between two valid readings. While the side is UNKNOWN (fresh boot or reset, no
+	 * remembered end stop), the first valid reading is an event too, as stock: open deploys, closed retracts. */
+	bool first = door != DOOR_INVALID && s->last_door == DOOR_INVALID && s->st == M_UNKNOWN;
+	bool event = first || (door != DOOR_INVALID && s->last_door != DOOR_INVALID && door != s->last_door);
 
 	/* Commands and door events clear a latched fault (except a weld, which needs a command). */
 	if (s->st == M_FAULT) {
@@ -124,43 +135,49 @@ static void step_side(struct motor *m, struct motor_in *in, int i)
 		else if (motor_oc_isr(m, i, in->current[i], now)) { /* stopped */ }
 		else if ((cmd == CMD_DEPLOY && s->coil == COIL_RETRACT) ||
 			 (autoable && door == DOOR_OPEN && s->coil == COIL_RETRACT)) {
-			stop(m, s, now, END_REVERSE); s->pending = COIL_DEPLOY;
+			stop(m, s, now, END_REVERSE); s->pending = COIL_DEPLOY; s->pending_cause = CAUSE_REVERSE;
 		} else if (cmd == CMD_RETRACT && s->coil == COIL_DEPLOY) {
-			stop(m, s, now, END_REVERSE); s->pending = COIL_RETRACT;
+			stop(m, s, now, END_REVERSE); s->pending = COIL_RETRACT; s->pending_cause = CAUSE_REVERSE;
 		}
 	} else if (s->st != M_FAULT) {
 		/* Weld check: current with both coils off, after the motor had time to coast. */
 		if (now - s->t_stop > 500 && in->current[i] > c->weld_counts) {
 			s->st = M_FAULT; s->fault = F_WELD; s->pending = COIL_OFF;
 		} else {
-			uint8_t want = COIL_OFF;
-			if (cmd == CMD_DEPLOY) want = COIL_DEPLOY;
-			else if (cmd == CMD_RETRACT) want = COIL_RETRACT;
+			uint8_t want = COIL_OFF, cause = CAUSE_DOOR;
+			uint8_t dcause = first ? CAUSE_BOOT : CAUSE_DOOR;
+			if (cmd == CMD_DEPLOY) { want = COIL_DEPLOY; cause = CAUSE_CMD; }
+			else if (cmd == CMD_RETRACT) { want = COIL_RETRACT; cause = CAUSE_CMD; }
 			else if (cmd == CMD_STOP) s->pending = COIL_OFF;
-			else if (s->pending) want = s->pending;
+			else if (s->pending) { want = s->pending; cause = s->pending_cause; }
 			else if (autoable) {
 				if (door == DOOR_OPEN && !in->no_deploy &&
-				    (s->st == M_RETRACTED || (event && s->st != M_DEPLOYED)))
-					want = COIL_DEPLOY;
-				else if (in->force_retract && s->st == M_DEPLOYED)
+				    (s->st == M_RETRACTED || (event && s->st != M_DEPLOYED))) {
+					want = COIL_DEPLOY; cause = dcause;
+				} else if (in->force_retract && s->st == M_DEPLOYED) {
+					want = COIL_RETRACT; cause = CAUSE_SPEED;
+				} else if (door == DOOR_CLOSED && s->st == M_DEPLOYED && now - s->t_deployed >= c->dwell_ms &&
+					 now - s->t_notclosed >= c->retract_delay_ms) {
 					want = COIL_RETRACT;
-				else if (door == DOOR_CLOSED && s->st == M_DEPLOYED && now - s->t_deployed >= c->dwell_ms &&
-					 now - s->t_notclosed >= c->retract_delay_ms)
-					want = COIL_RETRACT;
-				else if (door == DOOR_CLOSED && event && s->st == M_UNKNOWN)
-					want = COIL_RETRACT;
+				} else if (door == DOOR_CLOSED && event && s->st == M_UNKNOWN) {
+					want = COIL_RETRACT; cause = dcause;
+				}
 			} else if (c->auto_enabled && !in->can_alive && !s->silent_handled) {
-				/* CAN silent: fail stowed. */
+				/* CAN silent. Doors last seen closed (or none seen): fail stowed now. A door last seen open
+				 * (someone may be getting in): stay out until valid frames show it closed, or retract after the
+				 * long fallback (silent_open_retract_ms, 0 = never). */
 				if (!s->silent_since) s->silent_since = now ? now : 1;
+				cause = CAUSE_SILENT;
 				if (s->last_door == DOOR_OPEN) {
-					if (now - s->silent_since >= c->silent_open_retract_ms) want = COIL_RETRACT;
+					if (c->silent_open_retract_ms && now - s->silent_since >= c->silent_open_retract_ms)
+						want = COIL_RETRACT;
 				} else if (s->st != M_RETRACTED) {
 					want = COIL_RETRACT;
 				} else {
 					s->silent_handled = 1;
 				}
 			}
-			if (want != COIL_OFF && try_start(m, s, in, want) && !in->can_alive && cmd == CMD_NONE)
+			if (want != COIL_OFF && try_start(m, s, in, want, cause) && !in->can_alive && cmd == CMD_NONE)
 				s->silent_handled = 1;
 		}
 	}

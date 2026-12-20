@@ -18,7 +18,7 @@ void cfg_defaults(uint8_t b[CFG_SIZE], uint8_t mode)
 	wr16(b + 0, CFG_MAGIC); wr16(b + 2, CFG_VERSION); wr16(b + 4, CFG_SIZE);
 	b[6] = mode; b[7] = 0;
 	wr16(b + 8, 1000); wr16(b + 10, 2600); wr16(b + 12, 2300); wr16(b + 14, 80); wr16(b + 16, 800);
-	wr16(b + 18, 200); wr16(b + 20, 600); wr16(b + 22, 105); wr16(b + 24, 2000); wr16(b + 26, 300);
+	wr16(b + 18, 200); wr16(b + 20, 600); wr16(b + 22, 105); wr16(b + 24, 2000); wr16(b + 26, 1800);
 	b[28] = 20; b[29] = 4; wr16(b + 30, 0);
 	rule(b + 32, 0x245, 2, 0xC0, 0x40, 0x80, SIDE_LEFT);
 	rule(b + 48, 0x245, 2, 0x30, 0x10, 0x20, SIDE_RIGHT);
@@ -47,10 +47,10 @@ int cfg_check(const uint8_t b[CFG_SIZE])
 		 in(rd16(b + 20), 100, 4095) &&          /* weld */
 		 in(rd16(b + 22), 90, 150) &&            /* min supply */
 		 in(rd16(b + 24), 500, 10000) &&         /* CAN silent */
-		 in(rd16(b + 26), 60, 1800) &&           /* silent open retract */
+		 (rd16(b + 26) == 0 || in(rd16(b + 26), 300, 7200)) &&   /* silent open retract (0 = never) */
 		 in(b[28], 1, 24) && b[29] <= 12 &&
 		 rd16(b + 30) <= 10000 &&                /* retract delay */
-		 (b[CO_OPTIONS] & ~CFG_OPT_NO_SLEEP) == 0;
+		 (b[CO_OPTIONS] & ~(CFG_OPT_NO_SLEEP | CFG_OPT_BENCH_SLEEP)) == 0;
 	for (int i = 0; ok && i < b[29]; i++) {
 		const uint8_t *r = b + CO_RULES + 16 * i;
 		ok = rd16(r) <= 0x7FF && r[2] <= 7 && r[6] <= 2 && r[7] <= 1 && r[8] <= 7 &&

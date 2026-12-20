@@ -118,13 +118,14 @@ int main(int argc, char **argv)
 		CHECK(near(o.t, fr_times[k][0], 300) && near(c.t, fr_times[k][1], 300));
 	}
 	CHECK(r.door[1][13].v == DOOR_OPEN && near(r.door[1][13].t, 136.2, 300));  /* opened again at the end */
-	CHECK(r.runs[0] == 0);           /* left door already open at boot: no event, no move */
-	CHECK(r.runs[1] == 13);
+	CHECK(r.runs[0] == 1);           /* left door already open at boot: the first reading deploys (stock) */
+	CHECK(r.final_st[0] == M_DEPLOYED);
+	CHECK(r.runs[1] == 14);          /* right: boot retract (first reading closed) + 13 door moves */
 	CHECK(r.final_st[1] == M_DEPLOYED);
 	/* every other 0x245 frame lost: same decisions (5 Hz is inside the 500 ms timeout) */
 	struct result r2;
 	run(M_DROP_HALF, &r2);
-	CHECK(r2.nd[1] == 14 && r2.runs[1] == 13);
+	CHECK(r2.nd[1] == 14 && r2.runs[1] == 14);
 	for (int k = 0; k < r2.nd[1] && k < r.nd[1]; k++) CHECK(near(r2.door[1][k].t, r.door[1][k].t / 1000.0, 300));
 	/* stuck counter: frames rejected, doors invalid, nothing moves */
 	run(M_STUCK_CTR, &r2);
@@ -132,7 +133,7 @@ int main(int argc, char **argv)
 	CHECK(r2.ctr_fail > 4000 && r2.csum_fail == 0 && r2.runs[0] == 0 && r2.runs[1] == 0);
 	/* a flipped bit fails the CRC-8 and is ignored */
 	run(M_FLIP, &r2);
-	CHECK(r2.csum_fail > 300 && r2.runs[1] == 13);
+	CHECK(r2.csum_fail > 300 && r2.runs[1] == 14);
 	/* FR field 0 or 3 is invalid: the right side is never "open", never "closed" */
 	run(M_FR_ZERO, &r2);
 	CHECK(r2.csum_fail == 0 && r2.runs[1] == 0 && r2.nd[1] == 0);
@@ -141,8 +142,8 @@ int main(int argc, char **argv)
 	/* silence after 20 s: doors invalid within 500 ms; left (last open) waits 5 min; right was retracted */
 	run(M_SILENCE_20S, &r2);
 	CHECK(r2.door[0][r2.nd[0] - 1].v == DOOR_INVALID && near(r2.door[0][r2.nd[0] - 1].t, 20.5, 150));
-	CHECK(r2.runs[1] == 4);
-	CHECK(r2.runs[0] == 0);
+	CHECK(r2.runs[1] == 5);
+	CHECK(r2.runs[0] == 1);          /* deployed at boot; last seen open: stays out (30 min fallback) */
 	printf(fails ? "replay: %d FAILED\n" : "replay: all checks passed\n", fails);
 	free(frs);
 	return fails != 0;
