@@ -13,7 +13,7 @@ certificates or profiles to store, no Match repository.
 1. **App record.** In App Store Connect create the app (Apps → + → New App) with your bundle ID, and change
    `PRODUCT_BUNDLE_IDENTIFIER` / `bundleIdPrefix` in `ios/project.yml` to match (then `cd ios && xcodegen`).
 2. **API key.** App Store Connect → Users and Access → Integrations → App Store Connect API → Team Keys →
-   **+** (or reuse an existing Admin key, e.g. the one you made for Loop). Access: **Admin** (needed for cloud-managed signing certificates). Download the `.p8` (only possible
+   **+** (or reuse an existing Admin key from the same team). Access: **Admin** (needed for cloud-managed signing certificates). Download the `.p8` (only possible
    once) and note the **Key ID** and the **Issuer ID** shown above the key list.
 3. **Repository secrets** (Settings → Secrets and variables → Actions → New repository secret):
 
@@ -24,9 +24,8 @@ certificates or profiles to store, no Match repository.
    | `FASTLANE_KEY` | the full contents of the `.p8` file, including the BEGIN/END lines |
    | `TEAMID` | your Apple Developer Team ID (developer.apple.com → Account → Membership) |
 
-   The names match [Loop's browser build](https://loopkit.github.io/loopdocs/browser/secrets/), so if you
-   build Loop with GitHub Actions you can reuse the same key and values (`GH_PAT` and `MATCH_PASSWORD` are not
-   needed here). With the GitHub CLI: `gh secret set FASTLANE_KEY < AuthKey_XXXXXXXXXX.p8`, and
+   These are the common fastlane-style names, so a key already stored for another app's GitHub Actions
+   build can be reused as is. With the GitHub CLI: `gh secret set FASTLANE_KEY < AuthKey_XXXXXXXXXX.p8`, and
    `gh secret set FASTLANE_KEY_ID`, `gh secret set FASTLANE_ISSUER_ID`, `gh secret set TEAMID` (each prompts
    for the value).
 4. **Testers.** In App Store Connect → TestFlight, create an internal group with **automatic distribution**
