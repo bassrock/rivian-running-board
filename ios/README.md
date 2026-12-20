@@ -34,8 +34,8 @@ xcodebuild -project RunningBoards.xcodeproj -scheme RunningBoards \
 ```
 
 If you change `project.yml` (or add files and want a clean project), regenerate with `brew install xcodegen`
-and `cd ios && xcodegen`. The bundle id `dev.bassrock.runningboards` is a placeholder: set your team under
-Signing & Capabilities to run on a phone. Bluetooth only works on a real device; the iOS Simulator has none.
+and `cd ios && xcodegen`. The bundle id `com.bassrock.runningboards` is the maintainer's; change it and pass `DEVELOPMENT_TEAM=<your team>` (or set your team under
+Signing & Capabilities) to run on a phone. Bluetooth only works on a real device; the iOS Simulator has none.
 
 ### Without hardware
 

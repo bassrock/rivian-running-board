@@ -177,7 +177,6 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					C7DC2CA3EF207660E6286802 = {
-						DevelopmentTeam = TEAMID0000;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -305,7 +304,6 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = TEAMID0000;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = RunningBoards/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -313,7 +311,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = dev.bassrock.runningboards;
+				PRODUCT_BUNDLE_IDENTIFIER = com.bassrock.runningboards;
 				PRODUCT_NAME = RunningBoards;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -391,7 +389,6 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
-				DEVELOPMENT_TEAM = TEAMID0000;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = RunningBoards/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -399,7 +396,7 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = dev.bassrock.runningboards;
+				PRODUCT_BUNDLE_IDENTIFIER = com.bassrock.runningboards;
 				PRODUCT_NAME = RunningBoards;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = 1;

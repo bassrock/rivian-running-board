@@ -149,7 +149,7 @@ class TestMigration(unittest.TestCase):
 
     def test_stock_values(self):
         m = migrate_stock.parse_readback(self.img)
-        self.assertEqual(m.serial, "WTTB01234567890")
+        self.assertRegex(m.serial, r"^WTTB\d{11}$")  # real serial comes from the local (untracked) dump
         self.assertEqual(m.legacy_pin, bytes([1, 2, 3, 4, 5, 6]))
         self.assertEqual((m.motor_reverse, m.swap_sides, m.retract_mode, m.oc_index, m.disabled), (1, 0, 0, 3, False))
         self.assertEqual((m.runs_l, m.runs_r, m.timeouts_l, m.timeouts_r), (4117, 3059, 988, 2433))
@@ -281,7 +281,9 @@ class TestProvision(unittest.TestCase):
                                      "--address", "00:10:80:12:34:56")
             self.assertEqual(rc, 0)
             with open(ks) as f:
-                entry = json.load(f)["WTTB01234567890"]
+                store = json.load(f)
+                self.assertEqual(len(store), 1)
+                entry = next(iter(store.values()))
             self.assertEqual(entry["address"], "00:10:80:12:34:56")
             self.assertIn(entry["key"], so)
             with open(os.path.join(out, "prov_page.bin"), "rb") as f:
