@@ -810,6 +810,7 @@ static struct {
 	uint32_t burst_base, burst_n;     /* burst mode: 500 ms of door frames every 36 s, burst_n times */
 	uint8_t fl, fr;
 	int no_edges;                     /* the platform's edge capture sees nothing (EXTI pending not latched) */
+	uint32_t x_t[4]; uint16_t x_id[4]; /* single extra frames (wake-up of other nodes) */
 	uint32_t stops, edge_wakes, rtc_wakes;
 } W;
 
@@ -834,6 +835,12 @@ static int w_frames(void)
 		any = 1;
 	}
 	if (w_doors_due(now)) { door_frame(W.fl, W.fr, 2, 2); any = 1; }
+	for (int i = 0; i < 4; i++)
+		if (W.x_id[i] && now >= W.x_t[i] && (now - W.x_t[i]) % 50 == 0) {   /* from x_t on, 20 Hz */
+			uint8_t d[8] = { (uint8_t)i, 0xA5, 3, 4, 5, 6, 7, 8 };
+			app_can_frame(now, W.x_id[i], 8, d);
+			any = 1;
+		}
 	return any;
 }
 
@@ -844,7 +851,9 @@ static uint8_t w_stop(uint32_t period_ms, uint8_t arm)
 	uint32_t end = now + period_ms;
 	while (now < end) {
 		now++;
-		if ((arm & (SL_PA0 | SL_CAN)) && (w_flood_due(now) || w_doors_due(now))) {
+		int x = 0;
+		for (int i = 0; i < 4; i++) x |= W.x_id[i] && now >= W.x_t[i] && (now - W.x_t[i]) % 50 == 0;
+		if ((arm & (SL_PA0 | SL_CAN)) && (w_flood_due(now) || w_doors_due(now) || x)) {
 			src = (arm & SL_PA0) ? WAKE_PA0 : WAKE_CAN;   /* the frame whose edge woke us is lost */
 			break;
 		}
@@ -1003,6 +1012,90 @@ static void test_field_flood(void)
 	adc[1] = 5;
 }
 
+/* Wake timeline: flood while the truck sleeps, then other nodes wake (0x100, 0x200), then 0x245 */
+static void test_timeline(void)
+{
+	fresh_flash();
+	now = 1000;
+	make_prov(TKEY, 1);
+	uint8_t img[30000];
+	uint32_t sz = make_image(img, 0, 20000, 0x000100, 1);
+	install_direct(0, img, sz, 1, 1);
+	uint8_t b[256];
+	cfg_defaults(b, MODE_AUTO);
+	b[CO_OPTIONS] = CFG_OPT_NO_SLEEP;
+	cfg_seal(b);
+	CHECK_EQ(cfgs_write(b), FL_OK);
+	app_boot(0, RR_POWER, 0);
+	adc[1] = 2520;
+	memset(&W, 0, sizeof W);
+	W.fl = W.fr = 2; W.t_doors = now + 1; W.t_doors_end = now + 5000;
+	W.flood = 1; W.t_flood = now + 5000;
+	wrun(5000);
+	wrun(60000);                                     /* truck asleep: flood only */
+	CHECK(!app.tl.saved[0].valid);                   /* the flood's start is no timeline (no door frame) */
+	uint32_t h0 = ev_head(), T = now + 1000;
+	W.x_id[0] = 0x100; W.x_t[0] = T;
+	W.x_id[1] = 0x200; W.x_t[1] = T + 300;
+	W.fl = 1; W.t_doors = T + 800; W.t_doors_end = 0xFFFFFFFFu;
+	wrun(5000);
+	const struct timeline *tl = &app.tl.saved[0];
+	CHECK(tl->valid);
+	CHECK_EQ(tl->trigger, TL_TRIG_FRAME);
+	CHECK(tl->n >= 3);
+	CHECK_EQ(tl->e[0].id, 0x100); CHECK_EQ(tl->e[0].dt, 0); CHECK_EQ(tl->e[0].data[1], 0xA5);
+	CHECK_EQ(tl->e[1].id, 0x200); CHECK_EQ(tl->e[1].dt, 300);
+	CHECK_EQ(tl->e[2].id, 0x245); CHECK_EQ(tl->e[2].dt, 800);
+	int flood_seen = 0;
+	for (int i = 0; i < tl->n; i++) flood_seen |= tl->e[i].id == 0x634;
+	CHECK(!flood_seen);
+	CHECK_EQ(tl->door_acc_dt, 800);
+	CHECK_EQ(tl->door_valid_dt, 900);                /* debounce: second frame */
+	CHECK_EQ(tl->door_vals >> 6, DOOR_OPEN);
+	struct ev_rec e;
+	wrun(4000);
+	CHECK(find_ev(h0, EV_TIMELINE, &e) && e.side == tl->n && e.a == 900 && (e.b & 0xFF) == TL_TRIG_FRAME &&
+	      (e.b >> 16) == 800);
+	CHECK(find_ev(h0, EV_TIMELINE_ID, &e));
+	CHECK_EQ(count_ev(h0, EV_TIMELINE_ID, NULL), tl->n < 8 ? tl->n : 8);
+	login();
+	CHECK(req(T_WAKE_TIMELINE, (uint8_t[]){ 0, 0 }, 2));
+	CHECK_EQ(cl.r_payload[1], 1);
+	CHECK_EQ(cl.r_payload[3], tl->n);
+	CHECK_EQ(rd16(cl.r_payload + 10), 900);
+	CHECK_EQ(cl.r_payload[15], tl->n < 9 ? tl->n : 9);
+	CHECK_EQ(cl.r_len, 16 + 13 * cl.r_payload[15]);
+	CHECK_EQ(rd16(cl.r_payload + 16 + 13), 0x200);
+	CHECK_EQ(rd16(cl.r_payload + 16 + 13 + 2), 300);
+	CHECK(req(T_WAKE_TIMELINE, (uint8_t[]){ 1, 0 }, 2));
+	CHECK_EQ(cl.r_payload[1], 0);                    /* no older one yet */
+	CHECK(!req(T_WAKE_TIMELINE, (uint8_t[]){ 2, 0 }, 2) || cl.r_type != (T_WAKE_TIMELINE | 0x80));
+	/* the truck sleeps again (doors and the other nodes stop) and the box too; a node wakes with an edge */
+	W.fl = 2;
+	wrun(10000);                                     /* door closed: board in */
+	CHECK_EQ(app.motor.s[0].st, M_RETRACTED);
+	app.cfg[CO_OPTIONS] = 0;
+	app.options = 0;
+	hwh.sleep_ops = &w_ops;
+	W.x_id[0] = W.x_id[1] = 0;
+	W.t_doors_end = now;
+	W.flood = 0;
+	T = now + 120000;
+	W.x_id[2] = 0x300; W.x_t[2] = T;
+	W.fl = 1; W.t_doors = T + 500; W.t_doors_end = 0xFFFFFFFFu;
+	wrun(130000);
+	tl = &app.tl.saved[0];
+	if (getenv("TLDBG")) printf("sleeps_run %u trig %u t0-T %d edge %u stops %u\n", hwh.sleeps_run, tl->trigger, (int)(tl->t0 - T), W.edge_wakes, W.stops);
+	CHECK(app.tl.saved[1].valid);
+	CHECK(tl->trigger == TL_TRIG_PA0 || tl->trigger == TL_TRIG_CAN_EDGE);
+	CHECK(tl->t0 == T);
+	CHECK(tl->door_acc_dt >= 500 && tl->door_acc_dt <= 1700);
+	printf("timeline: awake box 0x100@0 0x200@300 0x245@800; asleep box edge start, door frame at %u ms\n",
+	       tl->door_acc_dt);
+	hwh.sleep_ops = NULL;
+	adc[1] = 5;
+}
+
 /* Shifted ADC scan (field): implausible temperature slot -> data not known good, no weld, chain restarted;
  * after a wake the weld check waits for known-good data and a weld must persist. */
 static void test_adc_shift(void)
@@ -1129,6 +1222,7 @@ int main(int argc, char **argv)
 	test_wake_blackbox();
 	test_field_flood();
 	test_adc_shift();
+	test_timeline();
 	test_rollback_event();
 	test_confirm_cut();
 	T_END("test_app");

@@ -14,7 +14,7 @@ LDFLAGS = -nostartfiles -Wl,--gc-sections -L../common -L$(OPENCM3)/lib -mcpu=cor
           --specs=nano.specs --specs=nosys.specs
 LDLIBS = -lopencm3_stm32f1
 CORE = core/app.c core/config.c core/cfgstore.c core/evlog.c core/canmon.c core/relay.c core/doors.c \
-       core/crc8.c core/motor.c
+       core/crc8.c core/motor.c core/timeline.c
 COMMON = ../common/crc.c ../common/cobs.c ../common/sha256.c ../common/frame.c ../common/session.c \
          ../common/flash.c ../common/slots.c ../common/prov.c ../common/plat_stm32.c
 SRC = hw/main.c $(CORE) $(COMMON)

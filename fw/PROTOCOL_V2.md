@@ -119,6 +119,7 @@ FW_INFO `info`: `valid` = install record present and image CRC32 matches; `tries
 | 0x11 | CONFIRM | – | `ok:u8`, sent only after the flag reads back 0x0000 (rule in section 7). Already confirmed → `ok` without writing. `ERR(BUSY)` while a relay is on or the supply is low (retry), `ERR(FLASH)` on read-back failure |
 | 0x12 | ENTER_DFU | – | `ok:u8`, then relays off, handoff request = 1, reset into bootloader DFU mode |
 | 0x14 | SUBSCRIBE_STATUS | `on:u8` | `ok:u8`; while on, `0xC1 STATUS` notification at 1 Hz |
+| 0x15 | WAKE_TIMELINE | `index:u8 (0 latest, 1 previous), first:u8 (< 32)` | (fw 1.0.5) `index:u8, valid:u8, trigger:u8 (1 first new frame, 2 PA0 edge wake, 3 CAN RX edge wake), n:u8 (IDs recorded, ≤ 32), age_s:u32 (since the start), door_frame_ms:u16 (first door frame a rule accepted), door_valid_ms:u16 (first valid door reading), door_raw:u8 (rule 0 raw byte then), door_vals:u8 (rules 0..3, 2 bits each, FL<<6), first:u8, k:u8, k × (id:u16, dt_ms:u16, dlc:u8, data:8)` with k ≤ 9 (16 + 13k ≤ 133 B); times in ms from the start, 0xFFFF = none/later. Recorder rules in ARCHITECTURE.md section 5 |
 
 **Black box.** From boot (and after op 3) the 256-frame snapshot ring records every received frame
 continuously (state 3, rolling). On an anomaly the device freezes it: it keeps recording 64 more frames or
@@ -199,6 +200,10 @@ Types (clients show unknown types raw):
   the last valid one) | last raw byte << 8. "Stale" = the rule has been invalid for `silent_ms` + 100 ms while
   the bus stayed alive (a whole-bus loss is a CAN_SILENT record instead); a = 0 follows only a logged a = 1.
 - 13 SNAPSHOT: a = trigger reason (black box above), b = frames in the ring at the trigger.
+- 14 TIMELINE (fw 1.0.5): a wake timeline finished. side = IDs recorded, a = ms to the first valid door reading,
+  b = trigger (bits 0..7) | door_vals (8..15) | ms to the first accepted door frame (16..31); 0xFFFF = none.
+- 15 TIMELINE_ID: follows TIMELINE for the first 8 IDs in order of appearance: side = index, a = CAN ID,
+  b = ms from the start (bits 0..15) | data[0] << 16 | data[1] << 24. The full list: WAKE_TIMELINE.
 
 `time_s` is seconds since that boot (the device has no wall clock; time asleep counts); `seq` is a global
 monotonic record number and is the ordering key. The log is in flash and survives resets and power loss.
@@ -384,3 +389,5 @@ encodes `wt1:<serial>:<key hex>`. A serial is 1–16 printable ASCII characters 
   means "the RTC listen heard a door frame"); SLEEP b = ms since the last door frame; SLEEP and WAKE side =
   records skipped by the one-per-minute rate limit; STATUS byte 17 = health flags (adc_valid, sleep_busy);
   BUS_HEALTH appends `listens:u32` (fw 1.0.4).
+- 2026-12-19 (fw 1.0.5): request 0x15 WAKE_TIMELINE and event types 14 TIMELINE / 15 TIMELINE_ID: a recorder of
+  the bus waking up (first appearance of each ID, first door frame) to look for a signal that precedes 0x245.

@@ -315,6 +315,14 @@ checked in since the last feed. Never from an ISR. A hang therefore ends every m
   updated, and implausible data restart the chain (at most every 200 ms). A weld must persist 300 ms. BLE on,
   IWDG back to 1 s, 30 s idle timer; the WAKE record logs the source and the latency to the first frame and to
   the first valid door reading.
+- **Wake timeline (1.0.5, `timeline.c`)**: the bus counts as asleep after 10 s without an accepted door frame.
+  The background (an ID seen more than 50 times since then, such as the 0x634 repeat) is ignored. The next
+  other frame, or an edge that woke the MCU, starts a timeline: the first appearance (ms from the start) and
+  first 8 data bytes of up to 32 IDs, the first accepted door frame and the first valid door reading. It ends
+  1 s after the first valid door reading (or at 32 IDs); a start with no door frame within 10 s is dropped. The
+  last two are kept in RAM (WAKE_TIMELINE) and the header plus the first 8 IDs go to the event log (types
+  14/15). While the box itself sleeps on a busy bus, the start is the first listen that heard a new ID, so up
+  to ~1 s of the lead is not seen; with sleep disabled (options bit0) the timeline is exact.
 - Consequence: no BLE while the truck sleeps. Keeping the module powered in STOP (wake on a PA10 edge) is a
   later option, decided after measuring current.
 

@@ -4,7 +4,7 @@ COMMON = ../common/crc.c ../common/cobs.c ../common/sha256.c ../common/frame.c .
          ../common/flash.c ../common/slots.c ../common/prov.c ../sim/flashsim.c
 BOOT = ../boot/dfu.c ../boot/bootcore.c
 APP = ../app/core/app.c ../app/core/config.c ../app/core/cfgstore.c ../app/core/evlog.c ../app/core/canmon.c \
-      ../app/core/relay.c ../app/core/doors.c ../app/core/crc8.c ../app/core/motor.c ../sim/hwhost.c
+      ../app/core/relay.c ../app/core/doors.c ../app/core/crc8.c ../app/core/motor.c ../app/core/timeline.c ../sim/hwhost.c
 B = build
 all: $(B)/test_common $(B)/test_boot $(B)/test_app $(B)/tools_default_cfg.bin
 	$(B)/test_common

@@ -7,6 +7,7 @@
 #include "motor.h"
 #include "canmon.h"
 #include "evlog.h"
+#include "timeline.h"
 #include "../../common/session.h"
 
 #define APP_UNCONFIRMED_REBOOT_MS (5u * 60u * 1000u)
@@ -88,7 +89,7 @@ struct app {
 	uint32_t action_at;
 	uint32_t pulse_until;
 	/* event queue */
-	struct ev_rec evq[24];
+	struct ev_rec evq[32];
 	uint8_t evq_n;
 	uint32_t ev_dropped;
 	uint32_t flash_errors;
@@ -108,6 +109,7 @@ struct app {
 	uint16_t sleeps_unlogged, wakes_unlogged;
 	uint8_t sleep_log_any, wake_log_any, sleep_busy;
 	uint32_t listens;         /* sleep-loop wakes that went back to STOP (no door frame heard) */
+	struct tlrec tl;          /* wake timeline recorder (CAN irq) */
 };
 extern struct app app;
 

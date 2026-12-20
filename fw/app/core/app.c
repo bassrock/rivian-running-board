@@ -345,6 +345,23 @@ static int handle(uint8_t t, const uint8_t *p, size_t n, uint8_t *r, uint8_t *rt
 		}
 		r[0] = 0;
 		return 1;
+	case T_WAKE_TIMELINE: {
+		if (n != 2 || p[0] > 1 || p[1] >= TL_MAX_IDS) break;
+		uint32_t k = hw_irq_save();
+		const struct timeline *tl = &app.tl.saved[p[0]];
+		r[0] = p[0]; r[1] = tl->valid; r[2] = tl->trigger; r[3] = tl->n;
+		wr32(r + 4, tl->valid ? ms_since(app.now, tl->t0) / 1000u : 0);
+		wr16(r + 8, tl->door_acc_dt); wr16(r + 10, tl->door_valid_dt);
+		r[12] = tl->door_raw; r[13] = tl->door_vals; r[14] = p[1];
+		uint8_t m = 0;
+		for (int i = p[1]; i < tl->n && m < 9; i++, m++) {
+			uint8_t *e = r + 16 + 13 * m;
+			wr16(e, tl->e[i].id); wr16(e + 2, tl->e[i].dt); e[4] = tl->e[i].dlc; memcpy(e + 5, tl->e[i].data, 8);
+		}
+		r[15] = m;
+		hw_irq_restore(k);
+		return 16 + 13 * m;
+	}
 	case T_SUBSCRIBE_STATUS:
 		if (n != 1 || p[0] > 1) break;
 		app.status_sub = p[0];
@@ -387,6 +404,7 @@ void app_init(const struct app_boot *b, uint32_t now)
 	}
 	doors_default(&app.doors);
 	canmon_init(&app.can);
+	tl_init(&app.tl, now);
 	apply_cfg();
 	app.min.inhibit = true;            /* until the first poll computed the real inputs */
 	for (int i = 0; i < DOOR_MAX_RULES; i++) app.prev_door[i] = DOOR_INVALID;
@@ -451,7 +469,16 @@ void app_tick(uint32_t now, const uint16_t adc[4])
 void app_can_frame(uint32_t now, uint16_t id, uint8_t dlc, const uint8_t *d)
 {
 	canmon_frame(&app.can, now, id, dlc, d);
-	if (doors_feed(&app.doors, now, id, d, dlc)) app.door_frames++;
+	int acc = doors_feed(&app.doors, now, id, d, dlc);
+	if (acc) app.door_frames++;
+	int valid = 0;
+	uint8_t vals = 0;
+	for (int i = 0; i < app.doors.n; i++) {
+		uint8_t v = doors_rule_val(&app.doors, now, i);
+		if (v != DOOR_INVALID) valid = 1;
+		if (i < 4) vals = (uint8_t)(vals | v << (6 - 2 * i));
+	}
+	tl_frame(&app.tl, now, id, dlc, d, acc, valid, app.doors.n ? app.doors.st[0].raw : 0, vals);
 	if (app.wake_armed) {
 		if (app.wake_frame_dt == 0xFFFFFFFFu) app.wake_frame_dt = now - app.t_wake;
 		for (int i = 0; i < app.doors.n; i++)
@@ -528,6 +555,24 @@ static void emit_wake(void)
 	app.wakes_unlogged = 0;
 	app.wake_log_any = 1;
 	app.t_wake_log = app.now;
+}
+
+/* a finished wake timeline: header record + the first 8 IDs (PROTOCOL_V2 section 6, types 14/15) */
+static void timeline_poll(void)
+{
+	struct timeline tl;
+	uint32_t k = hw_irq_save();
+	tl_tick(&app.tl, app.now);
+	int got = app.tl.new_saved;
+	app.tl.new_saved = 0;
+	if (got) tl = app.tl.saved[0];
+	hw_irq_restore(k);
+	if (!got) return;
+	queue_ev(EV_TIMELINE, tl.n, tl.door_valid_dt, (uint32_t)tl.trigger | (uint32_t)tl.door_vals << 8 |
+		 (uint32_t)tl.door_acc_dt << 16);
+	for (int i = 0; i < tl.n && i < 8; i++)
+		queue_ev(EV_TIMELINE_ID, (uint8_t)i, tl.e[i].id,
+			 (uint32_t)tl.e[i].dt | (uint32_t)tl.e[i].data[0] << 16 | (uint32_t)tl.e[i].data[1] << 24);
 }
 
 static void detect_events(void)
@@ -638,6 +683,7 @@ static void poll10(void)
 	uint8_t dl = doors_side(&app.doors, now, SIDE_LEFT), dr = doors_side(&app.doors, now, SIDE_RIGHT);
 	detect_events();
 	canmon_tick(&app.can, now);
+	timeline_poll();
 	/* die temperature (stock formula) */
 	int32_t mv = (int32_t)app.adc[3] * 3300 / 4096;
 	app.temp_c = (int8_t)((1430 - mv) * 10 / 43 + 14);
@@ -719,6 +765,11 @@ uint8_t app_sleep_run(const struct sleep_ops *o)
 		uint8_t arm = (uint8_t)(~busy & (SL_PA0 | SL_CAN));
 		app.sleep_busy = (busy & SL_CAN) != 0;
 		uint8_t src = o->stop(arm & SL_CAN ? SLEEP_QUIET_PERIOD_MS : SLEEP_BUSY_PERIOD_MS, arm);
+		if (src != WAKE_RTC) {
+			uint32_t k = hw_irq_save();
+			tl_edge(&app.tl, o->ms(), src == WAKE_PA0 ? TL_TRIG_PA0 : TL_TRIG_CAN_EDGE);
+			hw_irq_restore(k);
+		}
 		d0 = app.door_frames;
 		f0 = app.can.frames;
 		uint8_t seen = o->listen(src == WAKE_RTC ? SLEEP_LISTEN_MS : SLEEP_EDGE_LISTEN_MS, d0);
