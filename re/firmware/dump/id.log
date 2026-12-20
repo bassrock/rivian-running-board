@@ -1,0 +1,25 @@
+Open On-Chip Debugger 0.12.0+dev-snapshot (2026-02-16-16:07)
+Licensed under GNU GPL v2
+For bug reports, read
+	http://openocd.org/doc/doxygen/bugs.html
+Warn : TMS/SWDIO moved to GPIO 8 (pin 24). Check the wiring please!
+none separate
+adapter speed: 100 kHz
+srst_only separate srst_nogate srst_open_drain connect_assert_srst
+Info : BCM2835 GPIO JTAG/SWD bitbang driver
+Info : clock speed 100 kHz
+Info : SWD DPIDR 0x1ba01477 DPv1
+Info : [stm32f1x.cpu] Cortex-M3 r2p1 processor detected
+Info : [stm32f1x.cpu] target has 6 breakpoints, 4 watchpoints
+Info : [stm32f1x.cpu] Examination succeed
+Info : [stm32f1x.cpu] starting gdb server on 3333
+Info : Listening on port 3333 for gdb connections
+[stm32f1x.cpu] halted due to debug-request, current mode: Thread 
+xPSR: 0x01000000 pc: 0x080019bc msp: 0x20001c58
+0xe0042000: 13030410 
+0x1ffff7e0: 00140080 
+0x4002201c: 03fffffc 
+0x1ffff800: ffff5aa5 ffffffff ffffffff ffffffff 
+0x08000000: 20001c58 080019bd 08000479 0800047b 0800047f 08000483 08000487 00000000 
+0x1ffff7e8: 4c4a5695 0a323432 32394538 
+shutdown command invoked

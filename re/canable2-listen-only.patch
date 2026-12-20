@@ -1,0 +1,63 @@
+diff --git a/src/can.c b/src/can.c
+index 456c375..1356416 100644
+--- a/src/can.c
++++ b/src/can.c
+@@ -89,7 +89,8 @@ void can_enable(void)
+ 
+ 
+     	//can_handle.Init.Prescaler = prescaler;
+-    	can_handle.Init.Mode = FDCAN_MODE_NORMAL;
++    	// LISTEN-ONLY BUILD: always bus-monitoring mode; this device never drives the bus.
++    	can_handle.Init.Mode = FDCAN_MODE_BUS_MONITORING;
+     	can_handle.Init.AutoRetransmission = can_autoretransmit;
+         can_handle.Init.TransmitPause = DISABLE; // emz
+         can_handle.Init.ProtocolException = DISABLE; // emz
+@@ -226,12 +227,7 @@ void can_set_silent(uint8_t silent)
+         // cannot set silent mode while on bus
+         return;
+     }
+-    if (silent)
+-    {
+-    	can_handle.Init.Mode = FDCAN_MODE_BUS_MONITORING; // !!!?!?!
+-    } else {
+-    	can_handle.Init.Mode = FDCAN_MODE_NORMAL;
+-    }
++    (void)silent; // LISTEN-ONLY BUILD: mode is fixed to bus monitoring in can_enable()
+ 
+     led_green_on();
+ }
+@@ -260,6 +256,8 @@ void can_set_autoretransmit(uint8_t autoretransmit)
+ // Send a message on the CAN bus. Called from USB ISR.
+ uint32_t can_tx(FDCAN_TxHeaderTypeDef *tx_msg_header, uint8_t* tx_msg_data)
+ {
++    return HAL_ERROR; // LISTEN-ONLY BUILD: transmit disabled
++
+ 	// If when we increment the head we're going to hit the tail
+ 	// (if we're filling the last spot in the queue)
+ 	if( ((txqueue.head + 1) % TXQUEUE_LEN) == txqueue.tail)
+diff --git a/src/slcan.c b/src/slcan.c
+index 4cdf4c0..6159f06 100644
+--- a/src/slcan.c
++++ b/src/slcan.c
+@@ -8,6 +8,7 @@
+ #include "error.h"
+ #include "slcan.h"
+ #include "usbd_cdc_if.h"
++#include "printf.h"
+ 
+ 
+ // Private variables
+@@ -236,8 +237,11 @@ int32_t slcan_parse_str(uint8_t *buf, uint8_t len)
+ 		case 'E':
+ 		{
+ 	        // Report error register
+-			char errstr[64] = {0};
+-			snprintf_(errstr, 64, "CANable Error Register: %X", (unsigned int)error_reg());
++			char errstr[96] = {0};
++			// LISTEN-ONLY BUILD: also report FDCAN protocol status (PSR) and error counters (ECR).
++			// Reading PSR resets LEC/DLEC to 7, so each E shows errors since the previous E.
++			snprintf_(errstr, 96, "CANable Error Register: %X PSR=%08X ECR=%08X", (unsigned int)error_reg(),
++			          (unsigned int)FDCAN1->PSR, (unsigned int)FDCAN1->ECR);
+ 			cdc_transmit((uint8_t*)errstr, strlen(errstr));
+ 	        return 0;
+ 		}

@@ -1,0 +1,23 @@
+# Vendor code / binaries: never commit
+re/raw/
+re/unpacked/
+re/pretty/
+re/src/
+re/firmware/dump/*.bin
+re/firmware/checkupdate_current.json
+# Personal captures (BLE snoop, truck CAN logs may contain VIN)
+re/capture/
+re/can/captures/
+# Third-party clones (canable patch kept as re/canable2-listen-only.patch)
+re/canable2-fw/
+# Build output
+fw/**/build/
+*.o
+*.elf
+*.map
+.DS_Store
+__pycache__/
+# Third-party firmware/manuals found online or in shared Drive: notes only
+re/firmware/found/**
+!re/firmware/found/**/
+!re/firmware/found/**/*.md
