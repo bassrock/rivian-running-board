@@ -13,19 +13,22 @@ certificates or profiles to store, no Match repository.
 1. **App record.** In App Store Connect create the app (Apps → + → New App) with your bundle ID, and change
    `PRODUCT_BUNDLE_IDENTIFIER` / `bundleIdPrefix` in `ios/project.yml` to match (then `cd ios && xcodegen`).
 2. **API key.** App Store Connect → Users and Access → Integrations → App Store Connect API → Team Keys →
-   **+**. Access: **Admin** (needed for cloud-managed signing certificates). Download the `.p8` (only possible
+   **+** (or reuse an existing Admin key, e.g. the one you made for Loop). Access: **Admin** (needed for cloud-managed signing certificates). Download the `.p8` (only possible
    once) and note the **Key ID** and the **Issuer ID** shown above the key list.
 3. **Repository secrets** (Settings → Secrets and variables → Actions → New repository secret):
 
    | Secret | Value |
    |---|---|
-   | `ASC_KEY_ID` | the key's Key ID |
-   | `ASC_ISSUER_ID` | the Issuer ID |
-   | `ASC_KEY_P8` | the full contents of the `.p8` file, including the BEGIN/END lines |
-   | `TEAM_ID` | your Apple Developer Team ID (developer.apple.com → Account → Membership) |
+   | `FASTLANE_KEY_ID` | the key's Key ID |
+   | `FASTLANE_ISSUER_ID` | the Issuer ID |
+   | `FASTLANE_KEY` | the full contents of the `.p8` file, including the BEGIN/END lines |
+   | `TEAMID` | your Apple Developer Team ID (developer.apple.com → Account → Membership) |
 
-   With the GitHub CLI: `gh secret set ASC_KEY_P8 < AuthKey_XXXXXXXXXX.p8`, and
-   `gh secret set ASC_KEY_ID`, `gh secret set ASC_ISSUER_ID`, `gh secret set TEAM_ID` (each prompts for the value).
+   The names match [Loop's browser build](https://loopkit.github.io/loopdocs/browser/secrets/), so if you
+   build Loop with GitHub Actions you can reuse the same key and values (`GH_PAT` and `MATCH_PASSWORD` are not
+   needed here). With the GitHub CLI: `gh secret set FASTLANE_KEY < AuthKey_XXXXXXXXXX.p8`, and
+   `gh secret set FASTLANE_KEY_ID`, `gh secret set FASTLANE_ISSUER_ID`, `gh secret set TEAMID` (each prompts
+   for the value).
 4. **Testers.** In App Store Connect → TestFlight, create an internal group with **automatic distribution**
    on, so every new build reaches its testers without clicking. External groups need a build to be
    submitted for beta review the first time.
