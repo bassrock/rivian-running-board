@@ -130,7 +130,8 @@ run to the end of the payload).
  4 u8  mode                 (0 auto,1 manual,2 observe,3 disabled)
  5 u8  flags                bit0 can_alive, bit1 inhibit (PB0 low), bit2 PB14, bit3 safe_mode,
                             bit4 image_unconfirmed, bit5 speed_valid, bit6 session_auth,
-                            bit7 no_12v (supply < 1.0 V: board fed from the 3.3 V debug header, see section 7)
+                            bit7 no_12v (supply < 1.0 V: board fed from the 3.3 V debug header, see section 7;
+                            the app does not sleep while it is set)
  6 u8  doors                FL<<6 | FR<<4 | RL<<2 | RR (2-bit: 0 invalid, 1 open, 2 closed) = config rules 0..3
  7 u8  state_l              motor state: 0 UNKNOWN,1 DEPLOYING,2 DEPLOYED,3 RETRACTING,4 RETRACTED,5 FAULT
  8 u8  state_r
@@ -190,6 +191,8 @@ Image descriptor at image offset 0x200 (32 B):
 `magic 'WTIM' (0x4D495457), hw_id:u16 (0x0D75), slot:u8 (0 A, 1 B), reserved:u8, version:u32, git:u32,
 size:u32 (filled by post-link tool, whole image incl. descriptor), reserved[12]`.
 Initial SP in the vector table is ≤ 0x20004FF0 (below the handoff block).
+The bootloader carries a 32-byte info block at 0x08000200: `magic 'WTBL' (0x4C425457), version:u32, git:u32,
+reserved`; the app reports `version` as FW_INFO `boot_ver` (0 if the magic is absent).
 
 Slot trailer page (last page of the slot):
 ```
@@ -212,8 +215,12 @@ Bytes 0x030–0x03F and 0x04A onward stay 0xFF. 'INST' = 0x54534E49. Rules (they
   at `trailer + 0x046` of **its own** slot (slot from its descriptor), never an erase, under the normal
   flash rules (no relay on, supply OK), then read back. A partly programmed flag is simply programmed again.
 
-Config blob v1 (256 B), stored in the config banks (append-style copies, each copy 256 B aligned; newest
-valid copy wins; when a bank fills, write the next copy to the other bank, then erase the old bank).
+Config blob v1 (256 B), stored in the config banks (append-style copies, each copy 256 B aligned, 8 per
+bank, the 2-byte magic programmed last; newest valid copy wins; when a bank fills, write the next copy to slot 0
+of the other bank, then invalidate the old bank's copies by programming their magic to 0x0000, newest first, then
+erase the old bank). Newest = the last valid copy in its bank; if both banks hold a valid copy (power cut during a
+bank switch), the bank whose 8 slots are all used is the old one. Before writing, the device first erases
+leftovers of an interrupted switch in the inactive bank.
 The CRC is computed by whoever builds the blob (client for CFG_COMMIT 0, device for defaults and SET_MODE):
 ```
   0 u16 magic 0x4643 ('CF')   2 u16 version=1   4 u16 size=256   6 u8 mode   7 u8 bitrate_idx (0 500k,1 250k,2 125k)
@@ -227,6 +234,15 @@ The CRC is computed by whoever builds the blob (client for CFG_COMMIT 0, device 
                     deploy_max_kph_x100:u16 (500), retract_above_kph_x100:u16 (1500), reserved[4]
 240 u8 options (bit0 = sleep disabled; other bits 0)   241 reserved[11] (0)   252 u32 crc32 (IEEE over 0..251)
 ```
+Range checks of CFG_COMMIT action 0 (reason 2), after magic/version/size/crc (reason 1); clients should apply
+the same: `mode` ≤ 3, `bitrate_idx` ≤ 2, `dwell_ms` ≤ 10000, `max_run_ms` 500..3500, `oc_counts` ≤ 2300,
+`oc_hold_ms` 5..80, `oc_blank_ms` ≤ 800, `dead_ms` 200..2000, `weld_counts` 100..4095, `min_supply_dv` 90..150,
+`silent_ms` 500..10000, `silent_open_retract_s` 60..1800, `max_deploys_per_min` 1..24, `n_rules` ≤ 12,
+`retract_delay_ms` ≤ 10000; for each of the first `n_rules` rules: `id` ≤ 0x7FF, `byte` ≤ 7, `side` ≤ 2,
+`csum` ≤ 1, `ctr_byte` ≤ 7, `debounce` ≤ 50, `enabled` ≤ 1, `timeout_ms` 50..10000 (unused rule slots are not
+checked); speed rule (always checked): `id` ≤ 0x7FF, `len` 1|2, `byte + len` ≤ 8, `big_endian` and `enabled`
+0|1; `options` only bit0.
+
 Defaults: rules 0–3 = 0x245 byte 2: FL mask 0xC0 open 0x40 closed 0x80 side L; FR 0x30/0x10/0x20 R;
 RL 0x0C/0x04/0x08 L; RR 0x03/0x01/0x02 R; csum 1, ctr_byte 1, ctr_mask 0x0F, debounce 2, timeout 500.
 Speed rule default: id 0x208, byte 6, len 2, big-endian, disabled, scale_x100 100
@@ -294,7 +310,7 @@ Clients compute the HMAC tag themselves with the device key.
 `~/.config/wtctl/devices.json`, mode 0600, a JSON object keyed by serial:
 `{"WTTB01234567890": {"key": "<32 lowercase hex>", "address": "00:10:80:12:34:56" or null, "hw_id": 3445,
 "provisioned": "<ISO-8601 time>"}}`. Unknown fields are kept by every writer. The QR code printed at provisioning
-encodes `wt1:<serial>:<key hex>`.
+encodes `wt1:<serial>:<key hex>`. A serial is 1–16 printable ASCII characters without spaces or ':'.
 
 ## Changelog
 
@@ -312,3 +328,7 @@ encodes `wt1:<serial>:<key hex>`.
 - 2026-12-19 client (wtctl): §8 "Status 3 or 5 failures on one page" is ambiguous; clients implement
   "status 3, or 5 unsuccessful PAGE_END rounds on one page: abort". Other client-side interpretations
   (HELLO retry uses a new `seq`, DATA takes a `seq`, retry-once after resync) are in `tools/wtctl/SPEC_NOTES.md`.
+- 2026-12-19 firmware implementation, part 2: config-bank rule made exact (8 copies per bank, magic last, old
+  bank invalidated by zeroing magics before its erase, the full bank is the old one); the complete CFG_COMMIT
+  range list (clients that check fewer ranges get reason 2 from the device for the rest); bootloader info block
+  at 0x08000200 as the source of FW_INFO `boot_ver`; no sleep while `no_12v`; serial character set.

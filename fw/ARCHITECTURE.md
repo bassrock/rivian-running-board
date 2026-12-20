@@ -385,8 +385,8 @@ Device config, 0x0801FC00 (mirror 0x0801F800), 0x84 bytes, magic `'U'`, byte 0x8
 | 0x50, 0x55–0x58 | 0 | profile 2 / built-in vehicle database select | checked: must be 0 (the flash profile is in use) |
 | 0x38 / 0x3C | 4117 / 3059 | left / right actuations (u32) | lifetime counters |
 | 0x40 / 0x44 | 988 / 2433 | left / right max-run timeouts (u32) | lifetime counters |
-| 0x28–0x2B | 10.8 V, 15.1 V, −1 °C, 53 °C | min/max supply and temperature | statistics seed |
-| 0x2C | 276 | sleep-day counter [I] | statistics seed |
+| 0x28–0x2B | 10.8 V, 15.1 V, −1 °C, 53 °C | min/max supply and temperature | statistics seed: recorded in `provision.json` only (no device field yet) |
+| 0x2C | 276 | sleep-day counter [I] | statistics seed: `provision.json` only |
 
 Not migrated, archive only: 0x03 and 0x2E (stock BLE-provisioning and learn-window flags), 0x53 (hall logic),
 0x59–0x7A (light-bar type and light settings), and the fields with no traced consumer (0x24, 0x5B–0x5D, 0x7B,
@@ -400,7 +400,8 @@ CAN profile, 0x0801EC00 (mirror 0x0801E400), 0xE4 bytes, magic 0x55AA, byte 0xE3
 | 0x06 | 0 | bit-rate index | config: 500 kbit/s |
 | 0x10–0x2F | byte 2 = 0x40, 0x10, 0x04, 0x01 | door frames LT, RT, LB, RB | the four default rules, widened to 2-bit masks |
 | 0x30–0x37 | 0 | aux signal | checked: must be empty |
-| 0x38–0xE3 | 0 | profiles 2–4 (turn signals for the lights) | not migrated |
+| 0x38–0xE2 | profile 2 has 0x3F = 0x08 on this unit, profiles 3–4 are 0xFF | profiles 2–4 (turn signals for the lights) | not migrated, not checked |
+| 0xE3 | sum | checksum of bytes 2..0xE2 | checked |
 
 The tool fails rather than guesses if the profile is not exactly this Rivian entry (database entry 0xC3 [C]).
 New at provisioning, not migrated: the 128-bit device key. The hardware id is the stock `0D 75` ("WT1075N").
