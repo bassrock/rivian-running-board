@@ -275,8 +275,13 @@ Interlocks:
   first reading after boot is no event" rule: with it, a door opened right after a wake or reset (or already
   open at boot) did not deploy the step.
 - **Door decoder after a gap** (bus lost, sleep): a rule starts over, so a value from before the gap is never
-  reported as current: any counter value is accepted once, and the value is debounced again (2 frames, about
+  reported as current: the first frame with a good checksum is accepted whatever its counter (no frames are
+  spent resyncing; continuity is checked from then on), and the value is debounced again (2 frames, about
   100 ms at 10 Hz). A wake by the door opening therefore deploys about 100 ms after the first frame.
+  Exception (1.0.6): once the counter is in step, the first valid value after none counts at once when its
+  frame advanced the counter (the truck sends 0x245 with every door field 0 for ~1.4 s after waking; the
+  first real value then deploys with no debounce wait). The first frame after a gap is always debounced, so a
+  stuck counter (one accepted frame per timeout) never yields a valid value.
 
 **Watchdog.** The bootloader starts the IWDG at 1 s (the option byte leaves it software-started [C]). The app
 feeds it only from the main loop, and only if the 1 kHz motor tick, the ADC and the protocol task have all
@@ -318,10 +323,14 @@ checked in since the last feed. Never from an ISR. A hang therefore ends every m
 - **Wake timeline (1.0.5, `timeline.c`)**: the bus counts as asleep after 10 s without an accepted door frame.
   The background (an ID seen more than 50 times since then, such as the 0x634 repeat) is ignored. The next
   other frame, or an edge that woke the MCU, starts a timeline: the first appearance (ms from the start) and
-  first 8 data bytes of up to 32 IDs, the first accepted door frame and the first valid door reading. It ends
-  1 s after the first valid door reading (or at 32 IDs); a start with no door frame within 10 s is dropped. The
-  last two are kept in RAM (WAKE_TIMELINE) and the header plus the first 8 IDs go to the event log (types
-  14/15). While the box itself sleeps on a busy bus, the start is the first listen that heard a new ID, so up
+  first 8 data bytes of up to 32 IDs, the first accepted door frame and the first valid door reading. 1.0.6
+  adds, for the latest timeline only: the first 40 frames on a door rule ID, raw, each with the decoder's
+  verdict (checksum, counter, accepted, gap reset) and the field decode of rules 0..3; and each change of data
+  on 0x54F 0x541 0x40A 0x20B 0x50F 0x130 0x140 0x150 during the first 3 s (the first sighting counts; at most
+  8 per ID, 64 in all). It ends 1 s after the first valid door reading but not before 3 s; with door frames
+  but no valid reading within 10 s it is kept (the frames show why), with no door frame it is dropped. The
+  last two are kept in RAM (WAKE_TIMELINE sections 0..2) and the header, the first 8 IDs and a door-frame
+  summary go to the event log (types 14/15/16). While the box itself sleeps on a busy bus, the start is the first listen that heard a new ID, so up
   to ~1 s of the lead is not seen; with sleep disabled (options bit0) the timeline is exact.
 - Consequence: no BLE while the truck sleeps. Keeping the module powered in STOP (wake on a PA10 edge) is a
   later option, decided after measuring current.
@@ -395,7 +404,7 @@ numeric rule (speed): id, start bit, length, byte order, scale, validity field, 
   | RR | 0x03 | 0x01 | 0x02 | right |
 
 - A frame is used only if the checksum passes, the counter advanced, and the value held for
-  `debounce_frames` (default 2, so 200 ms at 10 Hz). A signal older than `timeout_ms` (default 500) is invalid.
+  `debounce_frames` (default 2, so 100 ms more at 10 Hz; see the 1.0.6 exception above). A signal older than `timeout_ms` (default 500) is invalid.
 - An invalid or timed-out door neither deploys nor retracts by itself; the CAN-silent rule covers the bus
   going away.
 - Checksum profiles are data (polynomial, init, final XOR, how the ID is mixed in).

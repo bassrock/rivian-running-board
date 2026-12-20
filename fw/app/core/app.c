@@ -346,17 +346,28 @@ static int handle(uint8_t t, const uint8_t *p, size_t n, uint8_t *r, uint8_t *rt
 		r[0] = 0;
 		return 1;
 	case T_WAKE_TIMELINE: {
-		if (n != 2 || p[0] > 1 || p[1] >= TL_MAX_IDS) break;
+		/* index, first [, section: 0 IDs, 1 door frames, 2 watched-ID changes (latest timeline only)] */
+		uint8_t sec = n == 3 ? p[2] : 0;
+		if ((n != 2 && n != 3) || p[0] > 1 || sec > 2 || p[1] >= (sec == 2 ? TL_MAX_CH : sec == 1 ? TL_MAX_DF : TL_MAX_IDS))
+			break;
 		uint32_t k = hw_irq_save();
 		const struct timeline *tl = &app.tl.saved[p[0]];
-		r[0] = p[0]; r[1] = tl->valid; r[2] = tl->trigger; r[3] = tl->n;
+		const struct tl_raw *raw = &app.tl.raw_saved;
+		uint8_t cnt = sec == 0 ? tl->n : p[0] ? 0 : sec == 1 ? raw->ndf : raw->nch;
+		r[0] = p[0]; r[1] = tl->valid; r[2] = tl->trigger; r[3] = cnt;
 		wr32(r + 4, tl->valid ? ms_since(app.now, tl->t0) / 1000u : 0);
 		wr16(r + 8, tl->door_acc_dt); wr16(r + 10, tl->door_valid_dt);
 		r[12] = tl->door_raw; r[13] = tl->door_vals; r[14] = p[1];
 		uint8_t m = 0;
-		for (int i = p[1]; i < tl->n && m < 9; i++, m++) {
+		for (int i = p[1]; i < cnt && m < 9; i++, m++) {
 			uint8_t *e = r + 16 + 13 * m;
-			wr16(e, tl->e[i].id); wr16(e + 2, tl->e[i].dt); e[4] = tl->e[i].dlc; memcpy(e + 5, tl->e[i].data, 8);
+			if (sec == 1) {   /* dt u16, flags u8, vals u8, dlc u8, data 8 */
+				const struct tl_df *f = &raw->df[i];
+				wr16(e, f->dt); e[2] = f->flags; e[3] = f->vals; e[4] = f->dlc; memcpy(e + 5, f->data, 8);
+			} else {          /* id u16, dt u16, dlc u8, data 8 */
+				const struct tl_ent *x = sec == 2 ? &raw->ch[i] : &tl->e[i];
+				wr16(e, x->id); wr16(e + 2, x->dt); e[4] = x->dlc; memcpy(e + 5, x->data, 8);
+			}
 		}
 		r[15] = m;
 		hw_irq_restore(k);
@@ -469,7 +480,8 @@ void app_tick(uint32_t now, const uint16_t adc[4])
 void app_can_frame(uint32_t now, uint16_t id, uint8_t dlc, const uint8_t *d)
 {
 	canmon_frame(&app.can, now, id, dlc, d);
-	int acc = doors_feed(&app.doors, now, id, d, dlc);
+	struct door_dbg dd;
+	int acc = doors_feed(&app.doors, now, id, d, dlc, &dd);
 	if (acc) app.door_frames++;
 	int valid = 0;
 	uint8_t vals = 0;
@@ -478,7 +490,7 @@ void app_can_frame(uint32_t now, uint16_t id, uint8_t dlc, const uint8_t *d)
 		if (v != DOOR_INVALID) valid = 1;
 		if (i < 4) vals = (uint8_t)(vals | v << (6 - 2 * i));
 	}
-	tl_frame(&app.tl, now, id, dlc, d, acc, valid, app.doors.n ? app.doors.st[0].raw : 0, vals);
+	tl_frame(&app.tl, now, id, dlc, d, acc, valid, app.doors.n ? app.doors.st[0].raw : 0, vals, &dd);
 	if (app.wake_armed) {
 		if (app.wake_frame_dt == 0xFFFFFFFFu) app.wake_frame_dt = now - app.t_wake;
 		for (int i = 0; i < app.doors.n; i++)
@@ -557,22 +569,45 @@ static void emit_wake(void)
 	app.t_wake_log = app.now;
 }
 
-/* a finished wake timeline: header record + the first 8 IDs (PROTOCOL_V2 section 6, types 14/15) */
+/* a finished wake timeline: header record, the first 8 IDs and the door-frame summary (PROTOCOL_V2 section 6,
+ * types 14..16). The records are copied with the CAN interrupt masked and queued after (queue_ev notifies). */
 static void timeline_poll(void)
 {
-	struct timeline tl;
+	uint8_t ncs = 0, nctr = 0, ninv = 0, n, trig, vals, ndf;
+	uint16_t acc_dt, valid_dt;
+	uint32_t df0 = 0xFFFFu;
+	struct tl_ent e[8];
 	uint32_t k = hw_irq_save();
 	tl_tick(&app.tl, app.now);
-	int got = app.tl.new_saved;
+	if (!app.tl.new_saved) { hw_irq_restore(k); return; }
 	app.tl.new_saved = 0;
-	if (got) tl = app.tl.saved[0];
+	const struct timeline *tl = &app.tl.saved[0];
+	const struct tl_raw *r = &app.tl.raw_saved;
+	n = tl->n; trig = tl->trigger; vals = tl->door_vals; acc_dt = tl->door_acc_dt; valid_dt = tl->door_valid_dt;
+	memcpy(e, tl->e, sizeof e);
+	ndf = r->ndf;
+	if (ndf) df0 = (uint32_t)r->df[0].dt | (uint32_t)r->df[0].flags << 16 | (uint32_t)r->df[0].data[2] << 24;
+	/* door frames before the first valid reading, by the first check they failed */
+	for (int i = 0; i < ndf && r->df[i].dt < valid_dt; i++) {
+		uint8_t fl = r->df[i].flags;
+		if (!(fl & DF_CSUM_OK)) ncs++;
+		else if (!(fl & DF_CTR_OK)) nctr++;
+		else {   /* checks passed: count it if a door field decoded as neither open nor closed */
+			int bad = 0;
+			for (int j = 0; j < 4 && j < app.doors.n; j++)
+				if (((r->df[i].vals >> (6 - 2 * j)) & 3) == DOOR_INVALID) bad = 1;
+			ninv = (uint8_t)(ninv + bad);
+		}
+	}
 	hw_irq_restore(k);
-	if (!got) return;
-	queue_ev(EV_TIMELINE, tl.n, tl.door_valid_dt, (uint32_t)tl.trigger | (uint32_t)tl.door_vals << 8 |
-		 (uint32_t)tl.door_acc_dt << 16);
-	for (int i = 0; i < tl.n && i < 8; i++)
-		queue_ev(EV_TIMELINE_ID, (uint8_t)i, tl.e[i].id,
-			 (uint32_t)tl.e[i].dt | (uint32_t)tl.e[i].data[0] << 16 | (uint32_t)tl.e[i].data[1] << 24);
+	queue_ev(EV_TIMELINE, n, valid_dt, (uint32_t)trig | (uint32_t)vals << 8 | (uint32_t)acc_dt << 16);
+	for (int i = 0; i < n && i < 8; i++)
+		queue_ev(EV_TIMELINE_ID, (uint8_t)i, e[i].id,
+			 (uint32_t)e[i].dt | (uint32_t)e[i].data[0] << 16 | (uint32_t)e[i].data[1] << 24);
+	/* a: field-invalid (6 bits) | repeated counter << 6 (5 bits) | bad checksum << 11 (5 bits), saturated;
+	 * b: first door frame dt | its flags << 16 | its byte 2 << 24 (0xFFFF: none) */
+	queue_ev(EV_TIMELINE_DOOR, ndf, (uint16_t)((ninv > 63 ? 63 : ninv) | (nctr > 31 ? 31 : nctr) << 6 |
+						   (ncs > 31 ? 31 : ncs) << 11), df0);
 }
 
 static void detect_events(void)

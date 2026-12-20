@@ -1050,7 +1050,7 @@ static void test_timeline(void)
 	for (int i = 0; i < tl->n; i++) flood_seen |= tl->e[i].id == 0x634;
 	CHECK(!flood_seen);
 	CHECK_EQ(tl->door_acc_dt, 800);
-	CHECK_EQ(tl->door_valid_dt, 900);                /* debounce: second frame */
+	CHECK_EQ(tl->door_valid_dt, 900);                /* first frame after a gap: debounced (second frame) */
 	CHECK_EQ(tl->door_vals >> 6, DOOR_OPEN);
 	struct ev_rec e;
 	wrun(4000);
@@ -1094,6 +1094,132 @@ static void test_timeline(void)
 	       tl->door_acc_dt);
 	hwh.sleep_ops = NULL;
 	adc[1] = 5;
+}
+
+/* 0x245 frame with an explicit counter; bad_csum corrupts the checksum */
+static void door_frame_raw(uint8_t ctr, uint8_t field, int bad_csum)
+{
+	uint8_t d[8] = { 0, (uint8_t)(ctr & 0x0F), field, 0, 0, 0, 0, 0 };
+	uint8_t buf[9] = { 0x45, 0x02 };
+	memcpy(buf + 2, d + 1, 7);
+	d[0] = (uint8_t)(crc8(0x1D, 0, buf, 9) ^ (bad_csum ? 0x5A : 0));
+	app_can_frame(now, 0x245, 8, d);
+}
+
+/* Field wake 1.0.5 (truck): 0x245 arrives 298 ms after the wake but with every door field 0 until 1698 ms.
+ * 1.0.6: the raw door frames with the decoder's verdict, the changes on the watched IDs, the event summary,
+ * the readout, and the decoder taking the first valid value at once (deploy at 1698 ms, not 1798). */
+static void test_timeline_raw(void)
+{
+	fresh_flash();
+	now = 1000;
+	make_prov(TKEY, 1);
+	uint8_t img[30000];
+	uint32_t sz = make_image(img, 0, 20000, 0x000100, 1);
+	install_direct(0, img, sz, 1, 1);
+	uint8_t b[256];
+	cfg_defaults(b, MODE_AUTO);
+	b[CO_OPTIONS] = CFG_OPT_NO_SLEEP;
+	cfg_seal(b);
+	CHECK_EQ(cfgs_write(b), FL_OK);
+	app_boot(0, RR_POWER, 0);
+	adc[1] = 2520;
+	doors_for(3000, 2, 2);
+	run(20000);                                      /* truck asleep, bus silent */
+	CHECK_EQ(app.motor.s[1].st, M_RETRACTED);
+	uint32_t h0 = ev_head(), T = now;
+	uint8_t ctr = 3;
+	int k = 0, deployed_at = -1;
+	uint8_t d54f[8] = { 1, 2, 3, 4, 5, 6, 7, 8 }, d140[8] = { 0x40 };
+	for (uint32_t t = 0; t < 4000; t++) {
+		if (t == 0) app_can_frame(now, 0x54F, 8, d54f);
+		if (t == 28) app_can_frame(now, 0x541, 2, (uint8_t[]){ 0xAA, 0xBB });
+		if (t >= 262 && t % 10 == 2) { uint8_t c[8] = { (uint8_t)t, 0x13 }; app_can_frame(now, 0x130, 8, c); }
+		if (t >= 270 && t % 20 == 0) app_can_frame(now, 0x140, 8, d140);
+		if (t >= 298 && (t - 298) % 100 == 0) {
+			if (k == 3) door_frame_raw(ctr++, 0x00, 1);           /* bad checksum */
+			else if (k == 5) door_frame_raw((uint8_t)(ctr - 1), 0x00, 0);   /* repeated counter */
+			else door_frame_raw(ctr++, k < 14 ? 0x00 : 0x9A, 0);  /* fields 0, then FR open (raw 9a) */
+			k++;
+		}
+		run(1);
+		if (deployed_at < 0 && app.motor.s[1].coil == COIL_DEPLOY) deployed_at = (int)(now - T);
+	}
+	CHECK(deployed_at >= 1698 && deployed_at <= 1710);   /* counter already in step: no debounce wait */
+	printf("field wake: door frames from 298 ms, fields 0 until 1698 ms, deploy at %d ms\n", deployed_at);
+	const struct timeline *tl = &app.tl.saved[0];
+	const struct tl_raw *r = &app.tl.raw_saved;
+	CHECK(tl->valid);
+	CHECK_EQ(tl->t0, T);
+	CHECK_EQ(tl->door_acc_dt, 298);
+	CHECK_EQ(tl->door_valid_dt, 1698);
+	CHECK_EQ(tl->door_raw, 0x9A);
+	CHECK(r->ndf >= 28 && r->ndf <= 30);             /* every door frame until the 3 s window closed */
+	CHECK_EQ(r->df[0].dt, 298);
+	CHECK_EQ(r->df[0].flags, DF_MATCH | DF_CSUM_OK | DF_CTR_OK | DF_ACCEPTED | DF_GAP_RESET);
+	CHECK_EQ(r->df[0].vals, 0);
+	CHECK_EQ(r->df[0].data[2], 0);
+	CHECK_EQ(r->df[1].flags, DF_MATCH | DF_CSUM_OK | DF_CTR_OK | DF_ACCEPTED);   /* no resync after the gap */
+	CHECK_EQ(r->df[3].flags, DF_MATCH);              /* bad checksum */
+	CHECK_EQ(r->df[5].flags, DF_MATCH | DF_CSUM_OK); /* repeated counter */
+	CHECK_EQ(r->df[14].dt, 1698);
+	CHECK_EQ(r->df[14].data[2], 0x9A);
+	CHECK_EQ(r->df[14].vals, DOOR_CLOSED << 6 | DOOR_OPEN << 4 | DOOR_CLOSED << 2 | DOOR_CLOSED);
+	/* watched IDs: first sighting and each change, at most 8 per ID, first 3 s */
+	int n54f = 0, n541 = 0, n130 = 0, n140 = 0;
+	for (int i = 0; i < r->nch; i++) {
+		n54f += r->ch[i].id == 0x54F; n541 += r->ch[i].id == 0x541;
+		n130 += r->ch[i].id == 0x130; n140 += r->ch[i].id == 0x140;
+		CHECK(r->ch[i].dt < TL_CH_MS);
+	}
+	CHECK_EQ(n54f, 1); CHECK_EQ(n541, 1); CHECK_EQ(n130, TL_CH_PER_ID); CHECK_EQ(n140, 1);
+	CHECK_EQ(r->nch, 3 + TL_CH_PER_ID);
+	CHECK_EQ(r->ch[0].id, 0x54F); CHECK_EQ(r->ch[0].dt, 0); CHECK_EQ(r->ch[0].data[7], 8);
+	CHECK_EQ(r->ch[1].id, 0x541); CHECK_EQ(r->ch[1].dt, 28); CHECK_EQ(r->ch[1].dlc, 2);
+	/* event summary: 14 frames before the valid one: 1 bad checksum, 1 repeated counter, 12 with fields 0 */
+	run(4000);
+	struct ev_rec e;
+	CHECK(find_ev(h0, EV_TIMELINE_DOOR, &e));
+	CHECK_EQ(e.side, r->ndf);
+	CHECK_EQ(e.a, 12u | 1u << 6 | 1u << 11);
+	CHECK_EQ(e.b & 0xFFFF, 298);
+	CHECK_EQ((e.b >> 16) & 0xFF, DF_MATCH | DF_CSUM_OK | DF_CTR_OK | DF_ACCEPTED | DF_GAP_RESET);
+	CHECK(find_ev(h0, EV_TIMELINE, &e) && e.a == 1698 && (e.b >> 16) == 298);
+	/* readout: section 1 door frames, section 2 changes */
+	login();
+	CHECK(req(T_WAKE_TIMELINE, (uint8_t[]){ 0, 0, 1 }, 3));
+	CHECK_EQ(cl.r_payload[3], r->ndf);
+	CHECK_EQ(cl.r_payload[15], 9);
+	CHECK_EQ(cl.r_len, 16 + 13 * 9);
+	CHECK_EQ(rd16(cl.r_payload + 16), 298);
+	CHECK_EQ(cl.r_payload[16 + 2], r->df[0].flags);
+	CHECK_EQ(cl.r_payload[16 + 13 * 3 + 2], DF_MATCH);
+	CHECK(req(T_WAKE_TIMELINE, (uint8_t[]){ 0, 9, 1 }, 3));
+	CHECK_EQ(cl.r_payload[14], 9);
+	CHECK_EQ(rd16(cl.r_payload + 16 + 13 * 5), 1698);   /* frame 14 */
+	CHECK_EQ(cl.r_payload[16 + 13 * 5 + 5 + 2], 0x9A);
+	CHECK(req(T_WAKE_TIMELINE, (uint8_t[]){ 0, 0, 2 }, 3));
+	CHECK_EQ(cl.r_payload[3], r->nch);
+	CHECK_EQ(rd16(cl.r_payload + 16), 0x54F);
+	CHECK_EQ(rd16(cl.r_payload + 16 + 13), 0x541);
+	CHECK_EQ(rd16(cl.r_payload + 16 + 13 + 2), 28);
+	CHECK(req(T_WAKE_TIMELINE, (uint8_t[]){ 1, 0, 1 }, 3));
+	CHECK_EQ(cl.r_payload[3], 0);                    /* raw data only for the latest timeline */
+	CHECK_EQ(cl.r_len, 16);
+	CHECK(!req(T_WAKE_TIMELINE, (uint8_t[]){ 0, 0, 3 }, 3) || cl.r_type != (T_WAKE_TIMELINE | 0x80));
+	CHECK(!req(T_WAKE_TIMELINE, (uint8_t[]){ 0, TL_MAX_DF, 1 }, 3) || cl.r_type != (T_WAKE_TIMELINE | 0x80));
+	/* a wake whose door fields never become valid is kept (the frames show why) */
+	run(20000);
+	uint32_t T2 = now;
+	app_can_frame(now, 0x54F, 8, d54f);
+	for (uint32_t t = 0; t < 12000; t++) {
+		if (t >= 300 && t % 100 == 0) door_frame_raw(ctr++, 0x00, 0);
+		run(1);
+	}
+	CHECK_EQ(app.tl.saved[0].t0, T2);
+	CHECK_EQ(app.tl.saved[0].door_valid_dt, 0xFFFF);
+	CHECK_EQ(app.tl.raw_saved.ndf, TL_MAX_DF);
+	CHECK_EQ(app.tl.saved[1].t0, T);
 }
 
 /* Shifted ADC scan (field): implausible temperature slot -> data not known good, no weld, chain restarted;
@@ -1223,6 +1349,7 @@ int main(int argc, char **argv)
 	test_field_flood();
 	test_adc_shift();
 	test_timeline();
+	test_timeline_raw();
 	test_rollback_event();
 	test_confirm_cut();
 	T_END("test_app");

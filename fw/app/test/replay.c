@@ -77,7 +77,7 @@ static void run(int mut, struct result *res)
 					r.d[0] = crc8(0x1D, 0, b, (size_t)r.len + 1);
 				}
 			}
-			doors_feed(&d, now, r.id, r.d, r.len);
+			doors_feed(&d, now, r.id, r.d, r.len, NULL);
 			last_frame = now;
 		}
 		struct motor_in in = { .now = now, .can_alive = now - last_frame < c.silent_ms, .supply_dv = 130 };

@@ -3,7 +3,9 @@
  * Configurable CAN door decoding (ARCHITECTURE.md section 6).
  * A rule extracts a field (byte & mask) from one CAN ID and compares it with open/closed values.
  * A frame is used only if its checksum passes and its counter advanced; a value must hold for
- * `debounce` consecutive frames; a signal older than `timeout_ms` is invalid. After such a gap (bus lost,
+ * `debounce` consecutive frames (1.0.6: the first valid value after none counts at once when its frame advanced
+ * the counter from an accepted frame, e.g. after the sender reported the field as 0 for a while; never on the
+ * first frame after a gap); a signal older than `timeout_ms` is invalid. After such a gap (bus lost,
  * sleep) the rule starts over: any counter value is accepted once and the value must be debounced again,
  * so a value from before the gap is never reported as current.
  */
@@ -44,8 +46,12 @@ struct doors {
 };
 
 void doors_default(struct doors *d);           /* Rivian Gen1 0x245 byte 2, four doors */
-/* returns the number of rules that accepted the frame (checksum and counter good) */
-int doors_feed(struct doors *d, uint32_t now_ms, uint16_t id, const uint8_t *data, uint8_t len);
+/* Per-frame decode result (diagnostics, wake timeline): for the first rule whose ID matched. */
+enum { DF_MATCH = 1, DF_CSUM_OK = 2, DF_CTR_OK = 4, DF_ACCEPTED = 8, DF_GAP_RESET = 16 };
+struct door_dbg { uint8_t flags; uint8_t vals; };   /* vals: field decode of rules 0..3, 2 bits each, FL<<6 */
+/* returns the number of rules that accepted the frame (checksum and counter good); dbg may be NULL */
+int doors_feed(struct doors *d, uint32_t now_ms, uint16_t id, const uint8_t *data, uint8_t len,
+	       struct door_dbg *dbg);
 /* Per side: DOOR_OPEN if any valid door on that side is open; DOOR_CLOSED if every door on that side
  * is valid and closed; otherwise DOOR_INVALID. */
 uint8_t doors_side(const struct doors *d, uint32_t now_ms, uint8_t side);

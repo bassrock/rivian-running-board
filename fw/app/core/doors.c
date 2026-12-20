@@ -32,29 +32,47 @@ static bool csum_ok(uint8_t prof, uint16_t id, const uint8_t *data, uint8_t len)
 	return false;
 }
 
-int doors_feed(struct doors *d, uint32_t now, uint16_t id, const uint8_t *data, uint8_t len)
+int doors_feed(struct doors *d, uint32_t now, uint16_t id, const uint8_t *data, uint8_t len,
+	       struct door_dbg *dbg)
 {
-	int acc = 0;
+	int acc = 0, first = 1;
+	if (dbg) { dbg->flags = 0; dbg->vals = 0; }
 	for (int i = 0; i < d->n; i++) {
 		const struct door_rule *r = &d->rule[i];
 		struct door_state *s = &d->st[i];
 		if (!r->enabled || r->id != id || r->byte >= len) continue;
 		s->frames++;
-		if (s->seen && ms_since(now, s->last_ms) > r->timeout_ms) {   /* after a gap: start over */
+		uint8_t f = data[r->byte] & r->mask;
+		uint8_t v = f == r->v_open ? DOOR_OPEN : f == r->v_closed ? DOOR_CLOSED : DOOR_INVALID;
+		int me = dbg && first;
+		first = 0;
+		if (dbg && i < 4) dbg->vals = (uint8_t)(dbg->vals | v << (6 - 2 * i));
+		if (me) dbg->flags |= DF_MATCH;
+		/* After a gap (sleep, bus lost): start over. The first frame with a good checksum is taken whatever
+		 * its counter; counter continuity is checked from then on, so no frames are spent resyncing. */
+		if (s->seen && ms_since(now, s->last_ms) > r->timeout_ms) {
 			s->val = DOOR_INVALID; s->cand = DOOR_INVALID; s->cand_n = 0; s->have_ctr = 0;
+			if (me) dbg->flags |= DF_GAP_RESET;
 		}
 		if (!csum_ok(r->csum, id, data, len)) { s->csum_fail++; continue; }
+		if (me) dbg->flags |= DF_CSUM_OK;
+		int fresh = 0;   /* the counter advanced from an accepted frame within the timeout */
 		if (r->ctr_mask) {
 			uint8_t c = data[r->ctr_byte] & r->ctr_mask;
+			fresh = s->have_ctr;
 			if (s->have_ctr && c == s->last_ctr) { s->ctr_fail++; continue; } /* stale/repeated */
 			s->last_ctr = c; s->have_ctr = 1;
 		}
+		if (me) dbg->flags |= DF_CTR_OK | DF_ACCEPTED;
 		s->raw = data[r->byte];
-		uint8_t f = data[r->byte] & r->mask;
-		uint8_t v = f == r->v_open ? DOOR_OPEN : f == r->v_closed ? DOOR_CLOSED : DOOR_INVALID;
 		if (v == s->cand) { if (s->cand_n < 255) s->cand_n++; }
 		else { s->cand = v; s->cand_n = 1; }
-		if (s->cand_n >= (r->debounce ? r->debounce : 1)) s->val = s->cand;
+		/* Debounce. Exception: the first valid value after none (e.g. the sender reported the field as 0 for a
+		 * while after waking) counts at once if this frame advanced the counter from an accepted one, so the
+		 * data is fresh. The first frame after a gap always waits for a second one: that keeps a stuck counter
+		 * (one accepted frame per timeout) from ever producing a valid value. */
+		if (s->cand_n >= (r->debounce ? r->debounce : 1) || (fresh && s->val == DOOR_INVALID && v != DOOR_INVALID))
+			s->val = s->cand;
 		s->last_ms = now;
 		s->seen = 1;
 		acc++;
