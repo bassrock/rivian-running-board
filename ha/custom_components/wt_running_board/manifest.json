@@ -1,0 +1,17 @@
+{
+  "domain": "wt_running_board",
+  "name": "WT Running Board",
+  "bluetooth": [
+    { "local_name": "WTTB*", "connectable": true },
+    { "service_uuid": "0000ffe0-0000-1000-8000-00805f9b34fb", "connectable": true }
+  ],
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["bluetooth_adapters"],
+  "documentation": "https://github.com/bassrock/rivian-running-board/tree/main/ha",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/bassrock/rivian-running-board/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

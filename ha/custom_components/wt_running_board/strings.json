@@ -1,0 +1,93 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Pick a running-board controller",
+        "description": "Controllers advertise their serial (WTTB…). Enter the device key printed at provisioning (32 hex characters or the wt1:… QR text). Open a door first if the truck is asleep.",
+        "data": { "address": "Device", "key": "Device key" }
+      },
+      "key": {
+        "title": "Set up {name}",
+        "description": "Enter the device key printed at provisioning (32 hex characters or the wt1:… QR text). Open a door first if the truck is asleep.",
+        "data": { "key": "Device key" }
+      },
+      "reauth_confirm": {
+        "title": "New key for {name}",
+        "description": "The device rejected the stored key. Enter the current key.",
+        "data": { "key": "Device key" }
+      }
+    },
+    "error": {
+      "invalid_key": "The key must be 32 hex characters or wt1:<serial>:<key>.",
+      "invalid_auth": "The device rejected this key.",
+      "locked": "Too many wrong keys: the device is locked for 30 seconds.",
+      "cannot_connect": "Could not connect. Make sure the truck is awake and an adapter or active ESPHome proxy is in range, and that no phone is connected.",
+      "wrong_device": "This QR code belongs to a different serial."
+    },
+    "abort": {
+      "already_configured": "This controller is already configured.",
+      "no_devices_found": "No running-board controllers found nearby.",
+      "not_supported": "This device is not a WT running-board controller.",
+      "reauth_successful": "Key updated."
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "door_fl": { "name": "Front left door" },
+      "door_fr": { "name": "Front right door" },
+      "door_rl": { "name": "Rear left door" },
+      "door_rr": { "name": "Rear right door" },
+      "deployed_left": { "name": "Left board deployed" },
+      "deployed_right": { "name": "Right board deployed" },
+      "can_alive": { "name": "CAN bus" },
+      "image_unconfirmed": { "name": "Firmware unconfirmed" }
+    },
+    "sensor": {
+      "state_left": {
+        "name": "Left board",
+        "state": { "unknown": "Unknown", "deploying": "Deploying", "deployed": "Deployed", "retracting": "Retracting", "retracted": "Retracted", "fault": "Fault" }
+      },
+      "state_right": {
+        "name": "Right board",
+        "state": { "unknown": "Unknown", "deploying": "Deploying", "deployed": "Deployed", "retracting": "Retracting", "retracted": "Retracted", "fault": "Fault" }
+      },
+      "fault": {
+        "name": "Fault",
+        "state": { "none": "None", "left_weld": "Left relay welded", "left_rate": "Left rate limit", "right_weld": "Right relay welded", "right_rate": "Right rate limit", "both": "Both sides" }
+      },
+      "supply_voltage": { "name": "Supply voltage" },
+      "temperature": { "name": "Temperature" },
+      "runs_left": { "name": "Left runs" },
+      "runs_right": { "name": "Right runs" },
+      "can_fps": { "name": "CAN frame rate" }
+    },
+    "button": {
+      "deploy_left": { "name": "Deploy left" },
+      "deploy_right": { "name": "Deploy right" },
+      "deploy_both": { "name": "Deploy both" },
+      "retract_left": { "name": "Retract left" },
+      "retract_right": { "name": "Retract right" },
+      "retract_both": { "name": "Retract both" },
+      "stop": { "name": "Stop" }
+    },
+    "select": {
+      "mode": {
+        "name": "Mode",
+        "state": { "auto": "Automatic", "manual": "Manual", "observe": "Observe only", "disabled": "Disabled" }
+      }
+    },
+    "update": {
+      "firmware": { "name": "Firmware" }
+    }
+  },
+  "services": {
+    "ota": {
+      "name": "Install firmware",
+      "description": "Install a wt-fw-<version>.zip release bundle (or a slot image) over Bluetooth. The file must be in a directory listed in allowlist_external_dirs (by default /config/www, e.g. /config/www/wt-fw-0.2.0.zip).",
+      "fields": {
+        "bundle_path": { "name": "Bundle path", "description": "Path of the release zip or app_slotX.bin on the Home Assistant host." }
+      }
+    }
+  }
+}

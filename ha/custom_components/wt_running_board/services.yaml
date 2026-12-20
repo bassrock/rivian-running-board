@@ -1,0 +1,11 @@
+ota:
+  target:
+    entity:
+      integration: wt_running_board
+      domain: update
+  fields:
+    bundle_path:
+      required: true
+      example: /config/www/wt-fw-0.2.0.zip
+      selector:
+        text:
