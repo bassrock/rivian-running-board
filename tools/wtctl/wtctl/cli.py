@@ -1,0 +1,426 @@
+"""wtctl command line."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import logging
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from . import protocol as p
+from .client import (
+    ClientError,
+    OtaProgress,
+    WTClient,
+    images_from_file,
+    load_devices,
+    lookup_key,
+    save_device,
+)
+from .protocol import MsgType
+
+
+def _out(args: argparse.Namespace, obj: Any, text: str | None = None) -> None:
+    if args.json:
+        print(json.dumps(obj, indent=2, default=lambda o: o.hex() if isinstance(o, bytes) else str(o)))
+    else:
+        print(text if text is not None else _pretty(obj))
+
+
+def _pretty(obj: Any, indent: int = 0) -> str:
+    pad = "  " * indent
+    if isinstance(obj, dict):
+        lines = []
+        for k, v in obj.items():
+            if isinstance(v, (dict, list)) and v:
+                lines.append(f"{pad}{k}:")
+                lines.append(_pretty(v, indent + 1))
+            else:
+                lines.append(f"{pad}{k}: {v}")
+        return "\n".join(lines)
+    if isinstance(obj, list):
+        return "\n".join(_pretty(v, indent) if isinstance(v, dict) else f"{pad}- {v}" for v in obj)
+    return f"{pad}{obj}"
+
+
+# ---------------------------------------------------------------------------- connection
+
+
+async def _make_client(args: argparse.Namespace) -> WTClient:
+    fixed_key = p.parse_key(args.key) if args.key else None
+    if args.tcp:
+        from .transport import TcpTransport
+
+        host, _, port = args.tcp.rpartition(":")
+        transport: Any = TcpTransport(host or "127.0.0.1", int(port or 7590))
+        hint = None
+    else:
+        from .transport import BleTransport, find_device, scan
+
+        target = args.address
+        if target is None:
+            devs = [(s, e["address"]) for s, e in load_devices().items() if e.get("address")]
+            if len(devs) == 1:
+                target = devs[0][1]
+            else:
+                found = await scan(5.0)
+                if len(found) != 1:
+                    raise ClientError(
+                        "no device found" if not found else "several devices found; pass --address"
+                    )
+                target = found[0][0]
+        hint = target
+        dev = await find_device(target) if not _looks_like_address(target) else target
+        transport = BleTransport(dev)
+
+    def key_lookup(serial: str) -> bytes | None:
+        return lookup_key(serial) or (lookup_key(hint) if hint else None)
+
+    return WTClient(transport, fixed_key, key_lookup=None if fixed_key else key_lookup)
+
+
+def _looks_like_address(s: str) -> bool:
+    return s.count(":") == 5 or s.count("-") == 4  # MAC or CoreBluetooth UUID
+
+
+@contextlib.asynccontextmanager
+async def _session(args: argparse.Namespace):
+    c = await _make_client(args)
+    await c.connect()
+    try:
+        yield c
+    finally:
+        with contextlib.suppress(Exception):
+            await c.close()
+
+
+# ---------------------------------------------------------------------------- commands
+
+
+async def cmd_scan(args: argparse.Namespace) -> None:
+    from .transport import scan
+
+    found = await scan(args.timeout)
+    known = load_devices()
+    rows = [{"address": a, "name": n, "rssi": r, "key": "yes" if n in known else "no"} for a, n, r in found]
+    _out(args, rows, "\n".join(f"{r['address']}  {r['name']:<16} rssi={r['rssi']}  key={r['key']}" for r in rows) or "no devices")
+
+
+def _status_text(s: p.Status) -> str:
+    d = s.to_dict()
+    doors = " ".join(f"{k}={v.lower()}" for k, v in d["doors"].items())
+    flags = ",".join(k for k, v in d["flags"].items() if v) or "-"
+    return (
+        f"mode {d['mode'].lower()}  up {s.uptime_s}s  fw {d['fw_version']}  supply {s.supply_v:.1f} V  temp {s.temp_c} C\n"
+        f"doors  {doors}\n"
+        f"left   {d['state_l'].lower():<10} fault={d['fault_l'].lower()} end={d['end_l'].lower()} "
+        f"I={s.current_l} peak={s.peak_l} runs={s.runs_l} timeouts={s.timeouts_l}\n"
+        f"right  {d['state_r'].lower():<10} fault={d['fault_r'].lower()} end={d['end_r'].lower()} "
+        f"I={s.current_r} peak={s.peak_r} runs={s.runs_r} timeouts={s.timeouts_r}\n"
+        f"CAN    {'alive' if s.can_alive else 'SILENT'} {s.can_fps} fps age={s.can_last_age_ms}ms rec={s.can_rec} "
+        f"lec={s.can_lec} {p.BITRATES.get(s.bitrate_idx, '?')} bit/s"
+        + (f"  speed {s.speed_kph:.1f} km/h" if s.speed_kph is not None else "")
+        + f"\nflags  {flags}"
+    )
+
+
+async def cmd_status(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        s = await c.status()
+        _out(args, s.to_dict(), _status_text(s))
+        if not args.watch:
+            return
+        q: asyncio.Queue = asyncio.Queue()
+        c.add_listener(lambda t, m: q.put_nowait(m) if t == MsgType.EVT_STATUS else None)
+        await c.subscribe_status(True)
+        while True:
+            s = await q.get()
+            if not args.json:
+                print("\033[2J\033[H", end="")
+            _out(args, s.to_dict(), _status_text(s))
+
+
+async def cmd_move(args: argparse.Namespace) -> None:
+    mask = p.parse_side(args.side)
+    async with _session(args) as c:
+        if args.command == "stop":
+            await c.stop(mask)
+        else:
+            await c.move(mask, p.Direction.DEPLOY if args.command == "deploy" else p.Direction.RETRACT, args.force)
+        print("ok")
+
+
+async def cmd_mode(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        await c.set_mode(args.mode)
+        print("ok")
+
+
+async def cmd_config(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        if args.action == "show":
+            cfg = await c.config_get()
+        elif args.action == "defaults":
+            cfg = await c.config_defaults()
+        else:
+            if not args.pairs:
+                raise ClientError("config set needs key=value pairs")
+            changes = {}
+            for kv in args.pairs:
+                k, sep, v = kv.partition("=")
+                if not sep:
+                    raise ClientError(f"expected key=value, got {kv!r}")
+                changes[k.strip()] = v.strip()
+            cfg = await c.config_set(changes)
+        for w in cfg.warnings():
+            print(f"warning: {w}", file=sys.stderr)
+        d = cfg.to_dict()
+        _out(args, d)
+
+
+async def cmd_log(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        def show(r: p.LogRecord) -> None:
+            if args.json:
+                print(json.dumps(r.to_dict() | {"text": r.describe()}))
+            else:
+                print(f"#{r.seq:<7} t+{r.time_s:>6}s  {r.type_name:<10} {r.describe()}")
+
+        start = args.from_seq
+        if start is None:
+            st = await c.log_read(0, 1)
+            start = max(st.oldest, st.head - args.last) if args.last else st.oldest
+        last = start - 1
+        async for r in c.log_iter(start):
+            show(r)
+            last = r.seq
+        if not args.follow:
+            return
+        q: asyncio.Queue = asyncio.Queue()
+        c.add_listener(lambda t, m: q.put_nowait(m) if t == MsgType.EVT_EVENT else None)
+        c.keep_alive(True)
+        while True:
+            r = await q.get()
+            if r.seq > last:
+                show(r)
+                last = r.seq
+
+
+async def cmd_health(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        h = await c.bus_health()
+        d = h.to_dict()
+        d["bitrate"] = p.BITRATES.get(h.bitrate_idx, "?")
+        _out(args, d)
+
+
+def _can_hex(data: bytes, dlc: int | None = None) -> str:
+    return data[: dlc if dlc is not None else len(data)].hex(" ")
+
+
+async def cmd_can(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        if args.action == "census":
+            ents = await c.can_census()
+            rows = [{"id": f"0x{e.id:03x}", "count": e.count, "period_ms": e.period_ms, "dlc": e.dlc, "data": _can_hex(e.data, e.dlc)} for e in ents]
+            _out(args, rows, "\n".join(f"{r['id']}  n={r['count']:<9} {r['period_ms']:>5} ms  [{r['dlc']}] {r['data']}" for r in rows))
+        elif args.action == "watch":
+            if not args.ids:
+                raise ClientError("can watch needs at least one id")
+            ids = [int(x, 16) for x in args.ids][:8]
+            q: asyncio.Queue = asyncio.Queue()
+            c.add_listener(lambda t, m: q.put_nowait(m) if t == MsgType.EVT_CAN_RECORDS else None)
+            await c.can_subscribe(p.CanSubscription(i, b"\xff" * 8, args.interval) for i in ids)
+            t_ms = 0
+            try:
+                while True:
+                    m = await q.get()
+                    if m.drops:
+                        print(f"-- {m.drops} records dropped")
+                    for r in m.records:
+                        t_ms += r.dt_ms
+                        print(f"{t_ms / 1000:10.3f}  0x{r.id:03x}  [{r.dlc}] {_can_hex(r.data)}")
+            finally:
+                with contextlib.suppress(Exception):
+                    await c.can_subscribe([])
+        elif args.action == "snapshot":
+            if args.arm or args.trigger is not None:
+                trig = int(args.trigger, 16) if args.trigger else 0xFFFF
+                st = await c.can_snapshot_arm(trig, args.pre)
+                print(f"armed: state={p.SNAP_STATES.get(st.state)} count={st.count}", file=sys.stderr)
+                while st.state == 1:
+                    await asyncio.sleep(1)
+                    st = await c.can_snapshot_status()
+            recs = await c.can_snapshot_read()
+            rows = [{"t_ms": r.t_ms, "id": f"0x{r.id:03x}", "dlc": r.dlc, "data": _can_hex(r.data, r.dlc)} for r in recs]
+            _out(args, rows, "\n".join(f"{r['t_ms']:>8}  {r['id']}  [{r['dlc']}] {r['data']}" for r in rows) or "snapshot empty")
+
+
+async def cmd_fw_info(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        fw = await c.fw_info()
+        d = fw.to_dict()
+        if c.hello:
+            d["hello"] = c.hello.to_dict()
+        _out(args, d)
+
+
+async def cmd_confirm(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        await c.confirm()
+        print("confirmed")
+
+
+async def cmd_reboot(args: argparse.Namespace) -> None:
+    async with _session(args) as c:
+        await c.reboot()
+        print("rebooting")
+
+
+async def cmd_ota(args: argparse.Namespace) -> None:
+    images = images_from_file(Path(args.file).read_bytes())
+    for slot, img in images.items():
+        d = p.parse_descriptor(img)
+        print(f"slot {p.SLOT_NAMES[slot]}: {len(img)} B, version {p.version_str(d.version)}, git {d.git:08x}", file=sys.stderr)
+    t0 = time.monotonic()
+
+    def progress(pr: OtaProgress) -> None:
+        if pr.phase == "transfer" and pr.total:
+            pct = 100 * pr.fraction
+            bar = "#" * int(pct / 2.5)
+            print(f"\r  transfer [{bar:<40}] {pr.done}/{pr.total} pages {pct:5.1f}%", end="", file=sys.stderr, flush=True)
+            if pr.done == pr.total:
+                print(file=sys.stderr)
+        else:
+            extra = f" ({pr.message})" if pr.message else ""
+            print(f"  {pr.phase}{extra}  [{time.monotonic() - t0:.0f}s]", file=sys.stderr)
+
+    async with _session(args) as c:
+        fw = await c.ota(images, progress)
+        _out(args, fw.to_dict(), f"OTA complete: slot {p.SLOT_NAMES[fw.running_slot]} "
+             f"{p.version_str(fw.slot(fw.running_slot).version)} confirmed")
+
+
+async def cmd_keys(args: argparse.Namespace) -> None:
+    if args.action == "add":
+        if args.serial and args.serial.startswith("wt1:") and not args.hexkey:
+            args.serial, key = p.parse_qr_payload(args.serial)  # scanned provisioning QR
+        elif not args.serial or not args.hexkey:
+            raise ClientError("usage: wtctl keys add <serial> <hexkey> | keys add wt1:<serial>:<hexkey>")
+        else:
+            key = p.parse_key(args.hexkey)
+        save_device(args.serial, key, args.address)
+        print(f"saved key for {args.serial}")
+        if args.qr:
+            try:
+                import qrcode  # type: ignore[import-not-found]
+            except ImportError:
+                raise ClientError("pip install 'wtctl[qr]' for QR output") from None
+            qr = qrcode.QRCode()
+            qr.add_data(p.qr_payload(args.serial, key))
+            qr.print_ascii(invert=True)
+    else:
+        devs = load_devices()
+        rows = [{"serial": s, "address": e.get("address") or "", "key": e["key"][:4] + "…" + e["key"][-4:]} for s, e in devs.items()]
+        _out(args, rows, "\n".join(f"{r['serial']:<16} {r['address']:<20} {r['key']}" for r in rows) or "no keys")
+
+
+# ---------------------------------------------------------------------------- parser
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="wtctl", description="WT1075N running-board open firmware client")
+    ap.add_argument("--version", action="version", version=f"wtctl {__version__}")
+    ap.add_argument("--tcp", metavar="HOST:PORT", help="connect to the simulator over TCP (e.g. localhost:7590)")
+    ap.add_argument("--address", "-a", help="BLE address or advertised name (serial)")
+    ap.add_argument("--key", help="device key (hex32); default: ~/.config/wtctl/devices.json")
+    ap.add_argument("--json", action="store_true", help="JSON output")
+    ap.add_argument("-v", "--verbose", action="count", default=0)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("scan", help="list nearby devices")
+    s.add_argument("--timeout", type=float, default=5.0)
+    s.set_defaults(func=cmd_scan)
+
+    s = sub.add_parser("status", help="show status")
+    s.add_argument("--watch", "-w", action="store_true", help="subscribe to 1 Hz status")
+    s.set_defaults(func=cmd_status)
+
+    for name in ("deploy", "retract", "stop"):
+        s = sub.add_parser(name, help=f"{name} board(s)")
+        s.add_argument("side", nargs="?", default="both", choices=["left", "right", "both"])
+        if name != "stop":
+            s.add_argument("--force", action="store_true", help="override the speed-unknown interlock")
+        else:
+            s.set_defaults(force=False)
+        s.set_defaults(func=cmd_move)
+
+    s = sub.add_parser("mode", help="set mode (persisted)")
+    s.add_argument("mode", choices=["auto", "manual", "observe", "disabled"])
+    s.set_defaults(func=cmd_mode)
+
+    s = sub.add_parser("config", help="show/set config")
+    s.add_argument("action", choices=["show", "set", "defaults"])
+    s.add_argument("pairs", nargs="*", metavar="key=value", help="e.g. dwell_ms=1500 rules[0].debounce=3 speed.enabled=1")
+    s.set_defaults(func=cmd_config)
+
+    s = sub.add_parser("log", help="read the event log")
+    s.add_argument("--follow", "-f", action="store_true")
+    s.add_argument("--from", dest="from_seq", type=int)
+    s.add_argument("--last", "-n", type=int, help="only the last N records")
+    s.set_defaults(func=cmd_log)
+
+    s = sub.add_parser("can", help="CAN introspection")
+    s.add_argument("action", choices=["census", "watch", "snapshot"])
+    s.add_argument("ids", nargs="*", help="hex CAN ids for watch (≤8)")
+    s.add_argument("--interval", type=int, default=0, help="watch: min interval per id (ms)")
+    s.add_argument("--arm", action="store_true", help="snapshot: arm now (trigger immediately)")
+    s.add_argument("--trigger", help="snapshot: arm with this hex trigger id")
+    s.add_argument("--pre", type=int, default=32, help="snapshot: frames before the trigger")
+    s.set_defaults(func=cmd_can)
+
+    sub.add_parser("health", help="CAN bus health").set_defaults(func=cmd_health)
+    sub.add_parser("fw-info", help="firmware slots").set_defaults(func=cmd_fw_info)
+
+    s = sub.add_parser("ota", help="firmware update from a release bundle or image")
+    s.add_argument("file", help="wt-fw-<version>.zip or app_slotX.bin")
+    s.set_defaults(func=cmd_ota)
+
+    sub.add_parser("confirm", help="confirm the running image").set_defaults(func=cmd_confirm)
+    sub.add_parser("reboot", help="reboot the device").set_defaults(func=cmd_reboot)
+
+    s = sub.add_parser("keys", help="manage device keys")
+    s.add_argument("action", choices=["add", "list"])
+    s.add_argument("serial", nargs="?")
+    s.add_argument("hexkey", nargs="?")
+    s.add_argument("--qr", action="store_true", help="print the key as a QR code")
+    s.set_defaults(func=cmd_keys)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.WARNING - 10 * args.verbose, format="%(levelname)s %(name)s: %(message)s")
+    try:
+        asyncio.run(args.func(args))
+    except KeyboardInterrupt:
+        return 130
+    except (ClientError, p.ProtocolError, ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    except Exception as e:  # transport errors from bleak etc.
+        if args.verbose:
+            raise
+        print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

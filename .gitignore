@@ -24,3 +24,5 @@ re/firmware/found/**
 fw/app/test/replay
 fw/app/test/test_motor
 *.dSYM/
+*.egg-info/
+.pytest_cache/

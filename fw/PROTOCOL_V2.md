@@ -309,3 +309,6 @@ encodes `wt1:<serial>:<key hex>`.
   stock); STATUS flag bit7 `no_12v` and the explicit supply rule (bench boards read PA2 ≈ 0); handoff byte 7 =
   `reset_reason` and the crash-loop thresholds; `reset_reason` codes and `boot_count`; STATUS `doors` = rules 0..3;
   section 10 key store and QR format.
+- 2026-12-19 client (wtctl): §8 "Status 3 or 5 failures on one page" is ambiguous; clients implement
+  "status 3, or 5 unsuccessful PAGE_END rounds on one page: abort". Other client-side interpretations
+  (HELLO retry uses a new `seq`, DATA takes a `seq`, retry-once after resync) are in `tools/wtctl/SPEC_NOTES.md`.
