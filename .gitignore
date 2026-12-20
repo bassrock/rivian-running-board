@@ -12,6 +12,7 @@ re/can/captures/
 re/canable2-fw/
 # Build output
 fw/**/build/
+fw/app/build-*/
 *.o
 *.elf
 *.map
