@@ -111,5 +111,6 @@ intentionally not in this repository.
 
 ## License
 
-No license has been chosen for this repository yet, so there is no LICENSE file. Third-party files keep
-their own licenses (above).
+MIT; see [LICENSE](LICENSE). Third-party files keep their own licenses (above): libopencm3 is LGPL-3.0
+(linked statically into the firmware; the firmware source is all here, so it can be relinked),
+opendbc's DBC is MIT.
