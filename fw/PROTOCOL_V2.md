@@ -112,13 +112,24 @@ FW_INFO `info`: `valid` = install record present and image CRC32 matches; `tries
 | 0x08 | CFG_SET | `offset:u16, bytes[1..128]`; offset+len ≤ 256. Writes a RAM staging copy, which is reset to the active config at every AUTH and after every CFG_COMMIT | `ok:u8` |
 | 0x09 | CFG_COMMIT | `action:u8` (0 validate+write staging, 1 discard staging, 2 write factory defaults). For action 0 the **client** must have staged a correct `crc32` at offset 252; the device checks magic, version, size, crc, then ranges, and never fixes the CRC | `ok:u8, reason:u8` (0 ok, 1 crc/magic/version/size, 2 range, 3 flash); always this response, never ERR, for a well-formed request |
 | 0x0B | LOG_READ | `from:u32 (a record's seq), max:u8 (≤7)` | `head:u32 (seq of the next record to be written), oldest:u32, n:u8, n × record(16)` (≤ 121 B); `from` < `oldest` starts at `oldest` |
-| 0x0C | BUS_HEALTH | – | `bitrate_idx:u8, fps:u16, last_age_ms:u16 (sat), rec:u8, tec:u8, lec:u8, overruns:u32, frames:u32, n_rules:u8, n × (age_ms:u16 sat, val:u8, csum_fail:u16 sat, ctr_fail:u16 sat)` (17 + 7n ≤ 101 B) |
+| 0x0C | BUS_HEALTH | – | `bitrate_idx:u8, fps:u16, last_age_ms:u16 (sat), rec:u8, tec:u8, lec:u8, overruns:u32, frames:u32, n_rules:u8, n × (age_ms:u16 sat, val:u8, csum_fail:u16 sat, ctr_fail:u16 sat)` (17 + 7n ≤ 101 B), then the diagnostics extension `wakes:u32, sleeps:u32, silent_episodes:u32, longest_silent_ms:u32, n × stale_episodes:u8 (sat)` (total 33 + 8n ≤ 129 B; clients must accept a response longer than they know) |
 | 0x0D | CAN_CENSUS | `start:u8` | `total:u8, start:u8, n:u8 (≤7), n × (id:u16, count:u32, period_ms:u16, dlc:u8, data[8])` (17 B each) |
 | 0x0E | CAN_SUBSCRIBE | `n:u8 (0 = stop, ≤8), n × (id:u16, change_mask[8], min_interval_ms:u16)` (12 B each) | `ok:u8` |
-| 0x0F | CAN_SNAPSHOT | `op:u8`: 0 arm `(trigger_id:u16 (0xFFFF = now), pre:u8 (frames before trigger, ≤255))`, 1 status, 2 read `(index:u16, max:u8 ≤ 8)` | op 0/1: `state:u8 (0 idle,1 armed,2 done), count:u16`; op 2: `index:u16, n:u8, n × (t_ms:u32, id:u16, dlc:u8, data[8])` (15 B each) |
+| 0x0F | CAN_SNAPSHOT | `op:u8`: 0 arm `(trigger_id:u16 (0xFFFF = now), pre:u8 (frames before trigger, ≤255))`, 1 status, 2 read `(index:u16, max:u8 ≤ 8)`, 3 clear (back to the rolling black box) | op 0/1/3: `state:u8 (0 idle, 1 armed, 2 done/frozen, 3 rolling, 4 freezing), count:u16, reason:u8, trigger_index:u16, trigger_age_ms:u32` (10 B; see "black box" below); op 2: `index:u16, n:u8, n × (t_ms:u32, id:u16, dlc:u8, data[8])` (15 B each), oldest first |
 | 0x11 | CONFIRM | – | `ok:u8`, sent only after the flag reads back 0x0000 (rule in section 7). Already confirmed → `ok` without writing. `ERR(BUSY)` while a relay is on or the supply is low (retry), `ERR(FLASH)` on read-back failure |
 | 0x12 | ENTER_DFU | – | `ok:u8`, then relays off, handoff request = 1, reset into bootloader DFU mode |
 | 0x14 | SUBSCRIBE_STATUS | `on:u8` | `ok:u8`; while on, `0xC1 STATUS` notification at 1 Hz |
+
+**Black box.** From boot (and after op 3) the 256-frame snapshot ring records every received frame
+continuously (state 3, rolling). On an anomaly the device freezes it: it keeps recording 64 more frames or
+2 s, whichever comes first (state 4), then stops (state 2) and writes a SNAPSHOT record. Triggers (`reason`):
+1 a move started by the CAN-silent rule, 2 a door rule went invalid (timed out) while a board was DEPLOYED or
+DEPLOYING, 3 five or more checksum/counter failures within one second, 4 a retract started within 10 s of a
+wake from sleep. A frozen ring is kept (RAM; lost on reset) until op 3 or op 0; reading it (op 2) does not
+clear it, and later triggers do not overwrite it. A manual capture (op 0) disables the automatic triggers
+until op 3. `reason` is 0 for a manual capture; `trigger_index` is the index (op 2 order) of the first frame
+at or after the trigger (manual: the trigger frame), `trigger_age_ms` the time since the trigger (both 0 while
+idle or rolling).
 
 Notifications: `0xC0 EVENT` (one log record, 16 B), `0xC1 STATUS` (struct status), `0xC2 CAN_RECORDS`
 (`drops:u16, n × (dt_ms:u16, id:u16, dlc:u8, data[dlc])`, payload ≤ 136; there is no count field, records
@@ -163,10 +174,29 @@ run to the end of the payload).
 ```
 
 Event / log record (16 B): `time_s:u32 (uptime-based, see note), seq:u32, type:u8, side:u8, a:u16, b:u32`.
-Types: 1 BOOT (a=reset reason, b=fw_version), 2 DOOR (side=door index 0..3, a=new value), 3 MOVE_START
-(a=dir), 4 MOVE_END (a=end reason, b=peak<<16 | duration_ms), 5 FAULT (a=fault), 6 CAN_SILENT (a=1 lost/0 back),
-7 MODE (a=mode), 8 CFG (a=reason), 9 OTA (a=0 confirmed,1 rollback). `time_s` is seconds since that boot
-(the device has no wall clock); `seq` is a global monotonic record number and is the ordering key.
+Types (clients show unknown types raw):
+- 1 BOOT: a = reset reason, b = fw_version.
+- 2 DOOR: side = rule index, a = new value (1 open, 2 closed).
+- 3 MOVE_START: side, a = dir (1 deploy, 2 retract), b = cause: 0 door (a door change, or a door open/closed
+  rule), 1 command (MOVE), 2 CAN-silent rule, 3 reversal (queued opposite move after a stop), 4 boot recovery
+  (first valid door reading while the side is UNKNOWN), 5 speed rule. A move delayed by the dead time keeps
+  its cause.
+- 4 MOVE_END: side, a = end reason, b = peak<<16 | duration_ms.
+- 5 FAULT: side, a = fault.
+- 6 CAN_SILENT: a = 1 lost / 0 back, b = last accepted raw door byte of rules 0..3 (rule i in bits 8i..8i+7).
+- 7 MODE (a = mode), 8 CFG (a = reason), 9 OTA (side = slot, a = 0 confirmed, 1 rollback, b = seq).
+- 10 SLEEP: a = reason (1 = bus idle), b = ms since the last CAN frame. Written before STOP is entered.
+- 11 WAKE: a = source (0 PA0, 1 RTC listen heard traffic, 2 reset/boot, 3 CAN RX edge), b = ms from the
+  wake to the first CAN frame (bits 0..15) | ms to the first valid door reading (bits 16..31), each
+  saturating at 0xFFFF (= none). Written when the first valid door reading arrives, after 65.5 s, or before
+  the next sleep, whichever is first. RTC wakes that hear nothing are not logged.
+- 12 RULE_STALE: side = rule index, a = 1 stale / 0 valid again, b = door value (1 open, 2 closed; for a = 1
+  the last valid one) | last raw byte << 8. "Stale" = the rule has been invalid for `silent_ms` + 100 ms while
+  the bus stayed alive (a whole-bus loss is a CAN_SILENT record instead); a = 0 follows only a logged a = 1.
+- 13 SNAPSHOT: a = trigger reason (black box above), b = frames in the ring at the trigger.
+
+`time_s` is seconds since that boot (the device has no wall clock; time asleep counts); `seq` is a global
+monotonic record number and is the ordering key. The log is in flash and survives resets and power loss.
 
 ## 7. Flash layout and persistent structures
 
@@ -226,22 +256,22 @@ The CRC is computed by whoever builds the blob (client for CFG_COMMIT 0, device 
   0 u16 magic 0x4643 ('CF')   2 u16 version=1   4 u16 size=256   6 u8 mode   7 u8 bitrate_idx (0 500k,1 250k,2 125k)
   8 u16 dwell_ms (1000)       10 u16 max_run_ms (2600, hard max 3500)   12 u16 oc_counts (2300)
  14 u16 oc_hold_ms (80)       16 u16 oc_blank_ms (800)  18 u16 dead_ms (200)  20 u16 weld_counts (600)
- 22 u16 min_supply_dv (105)   24 u16 silent_ms (2000)   26 u16 silent_open_retract_s (300, 60..1800)
+ 22 u16 min_supply_dv (105)   24 u16 silent_ms (2000)   26 u16 silent_open_retract_s (1800; 0 = never, else 300..7200)
  28 u8  max_deploys_per_min (20, ≤24)   29 u8 n_rules (≤12)   30 u16 retract_delay_ms (0)
  32 rules[12] × 16: id:u16, byte:u8, mask:u8, v_open:u8, v_closed:u8, side:u8 (0 L,1 R,2 none), csum:u8 (0 none,1 rivian crc8),
                     ctr_byte:u8, ctr_mask:u8, debounce:u8, enabled:u8, timeout_ms:u16, reserved:u16
 224 speed rule (16): id:u16, byte:u8, len:u8 (1|2), big_endian:u8, enabled:u8 (default 0), scale_x100:u16 (raw→kph×100 multiplier ×100; 0x208: raw is 0.01 kph so 100),
                     deploy_max_kph_x100:u16 (500), retract_above_kph_x100:u16 (1500), reserved[4]
-240 u8 options (bit0 = sleep disabled; other bits 0)   241 reserved[11] (0)   252 u32 crc32 (IEEE over 0..251)
+240 u8 options (bit0 = sleep disabled; bit1 = sleep allowed without 12 V, bench test only; other bits 0)   241 reserved[11] (0)   252 u32 crc32 (IEEE over 0..251)
 ```
 Range checks of CFG_COMMIT action 0 (reason 2), after magic/version/size/crc (reason 1); clients should apply
 the same: `mode` ≤ 3, `bitrate_idx` ≤ 2, `dwell_ms` ≤ 10000, `max_run_ms` 500..3500, `oc_counts` ≤ 2300,
 `oc_hold_ms` 5..80, `oc_blank_ms` ≤ 800, `dead_ms` 200..2000, `weld_counts` 100..4095, `min_supply_dv` 90..150,
-`silent_ms` 500..10000, `silent_open_retract_s` 60..1800, `max_deploys_per_min` 1..24, `n_rules` ≤ 12,
+`silent_ms` 500..10000, `silent_open_retract_s` 0 or 300..7200, `max_deploys_per_min` 1..24, `n_rules` ≤ 12,
 `retract_delay_ms` ≤ 10000; for each of the first `n_rules` rules: `id` ≤ 0x7FF, `byte` ≤ 7, `side` ≤ 2,
 `csum` ≤ 1, `ctr_byte` ≤ 7, `debounce` ≤ 50, `enabled` ≤ 1, `timeout_ms` 50..10000 (unused rule slots are not
 checked); speed rule (always checked): `id` ≤ 0x7FF, `len` 1|2, `byte + len` ≤ 8, `big_endian` and `enabled`
-0|1; `options` only bit0.
+0|1; `options` only bits 0 and 1.
 
 Defaults: rules 0–3 = 0x245 byte 2: FL mask 0xC0 open 0x40 closed 0x80 side L; FR 0x30/0x10/0x20 R;
 RL 0x0C/0x04/0x08 L; RR 0x03/0x01/0x02 R; csum 1, ctr_byte 1, ctr_mask 0x0F, debounce 2, timeout 500.
@@ -251,7 +281,9 @@ Speed rule default: id 0x208, byte 6, len 2, big-endian, disabled, scale_x100 10
 
 Handoff block (no-init RAM, last 16 B of SRAM, 0x20004FF0): `magic u32 'HOFF' (0x46464F48), request u8 (1 = stay in DFU),
 wdt_resets u8, flags u8, reset_reason u8 (written by the bootloader, codes as in FW_INFO), last_state_l u8, last_state_r u8,
-reserved[6]`. `wdt_resets` counts consecutive watchdog resets (the app clears it after 30 s of healthy running):
+last_door_l u8, last_door_r u8, reserved[4]`. The app keeps the motor state and the last valid door value per
+side there; after a reset other than power-on it restores a side that was DEPLOYED or RETRACTED together with
+its door value (any other state starts UNKNOWN). `wdt_resets` counts consecutive watchdog resets (the app clears it after 30 s of healthy running):
 at 3 the app runs in safe mode (compiled default config, mode observe); at 5–7 the bootloader boots the next
 bootable slot instead of the best one; at 8 it stays in DFU mode (its idle timeout clears the count and boots).
 
@@ -334,3 +366,9 @@ encodes `wt1:<serial>:<key hex>`. A serial is 1–16 printable ASCII characters 
   range list (clients that check fewer ranges get reason 2 from the device for the rest); bootloader info block
   at 0x08000200 as the source of FW_INFO `boot_ver`; no sleep while `no_12v`; serial character set.
 - 2026-12-19 bench: the `no_12v` threshold is 5.0 V, not 1.0 V (the bench unit on 3.3 V reads 3.3 V on PA2).
+- 2026-12-19 field symptom (stock: step did not deploy on a door opened after the truck sat, then moved
+  minutes later): event types 10 SLEEP, 11 WAKE, 12 RULE_STALE, 13 SNAPSHOT; MOVE_START b = cause;
+  CAN_SILENT b = last raw door bytes; BUS_HEALTH diagnostics extension (wakes, sleeps, silent episodes,
+  longest silent, stale episodes per rule); CAN_SNAPSHOT black box (rolling from boot, automatic freeze,
+  op 3 clear, 10-byte status with reason/trigger index/age); `silent_open_retract_s` default 1800, range 0 or
+  300..7200 (0 = never); options bit1 (bench sleep); handoff bytes 10-11 = last door value per side.

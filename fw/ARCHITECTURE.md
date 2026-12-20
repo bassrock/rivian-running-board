@@ -24,7 +24,7 @@ Code sizes and crypto timings are estimates.
 | Doors | 0x245 byte 2 = four 2-bit fields (FL, FR, RL, RR), 1 = open, 2 = closed, 0/3 = invalid. Left doors drive the left board, right doors the right |
 | Motor | Four relay coils PA4–PA7, one coil per direction per side. Stock timings as defaults: 1 s minimum dwell, 2.6 s maximum run, 2300-count over-current after 0.8 s blanking |
 | Motor safety | Hard limits compiled in (config can only tighten), over-current cut in the ADC ISR, IWDG as backstop, PB0 low = disabled |
-| CAN silent | Fail stowed: retract once after a timeout, then no automatic moves until valid frames return. Sleep after 30 s of silence, like stock |
+| CAN silent | Doors last closed: fail stowed (retract once). A door last seen open: stay out until valid frames show it closed (fallback 30 min, configurable, or never). Sleep after 30 s of silence, like stock; wake on CAN activity |
 | Not in v1 | Light bars (USART3 RS-485, PB8/PB9 power), hall sensors (PB6/PB7), BLE while asleep |
 
 The stock app cannot run under this layout (67.8 KB, linked at 0x08005000 [C]). Going back to stock is a
@@ -266,8 +266,17 @@ Interlocks:
   neighbouring pair, not yet on the kit's own pair (section 9). When the rule is enabled and valid, deploy
   needs 5 km/h or less and a deployed board retracts above 15 km/h. Manual `MOVE` with the rule enabled but
   no valid speed needs `force`.
-- **Position** is not stored in flash. After a reset the state is `UNKNOWN` and nothing moves until a door
-  event or a command; a move to the end stop is idempotent. The last state is kept in the handoff RAM block.
+- **Position** is not stored in flash. RAM keeps the state and the last valid door value per side through
+  STOP; the handoff RAM block keeps them across a reset, and the app restores a side that was DEPLOYED or
+  RETRACTED (a power-on reset, or a mid-travel state, starts `UNKNOWN`).
+- **Boot recovery, as stock:** while a side is `UNKNOWN`, the first valid door reading counts as a door
+  event: open deploys, closed retracts (a move to the end stop is idempotent; it ends on the timer or the
+  stall current). Otherwise an event is a change between two valid readings. This replaced the earlier "the
+  first reading after boot is no event" rule: with it, a door opened right after a wake or reset (or already
+  open at boot) did not deploy the step.
+- **Door decoder after a gap** (bus lost, sleep): a rule starts over, so a value from before the gap is never
+  reported as current: any counter value is accepted once, and the value is debounced again (2 frames, about
+  100 ms at 10 Hz). A wake by the door opening therefore deploys about 100 ms after the first frame.
 
 **Watchdog.** The bootloader starts the IWDG at 1 s (the option byte leaves it software-started [C]). The app
 feeds it only from the main loop, and only if the 1 kHz motor tick, the ADC and the protocol task have all
@@ -279,8 +288,17 @@ checked in since the last feed. Never from an ISR. A hang therefore ends every m
 - On entry: relays, PB15 and light power off, door LEDs off (PB4 = PB5 = 1), BLE module off (PB13 = 1, PA9
   to input pull-down), IWDG re-timed to about 12.8 s [A: the GD32 accepts a prescaler change while running],
   then STOP mode.
-- Wake: PA0 rising edge (EXTI0), or the RTC alarm on LSI about every 10 s, which only feeds the IWDG and
-  goes back to STOP. On a PA0 wake: clocks, ADC and CAN back up, BLE on, IWDG back to 1 s, 30 s idle timer.
+- Wake (stock): PA0 rising edge (EXTI0), or the RTC alarm on LSI about every 8 s, which feeds the IWDG.
+- Wake (added, after a field report of the stock unit not deploying when a door was opened after the truck
+  sat): **CAN RX (PA11) falling edge on EXTI11** — the first dominant bit of any frame wakes the MCU. EXTI taps
+  the pin input whatever the peripheral mode, so the pin stays configured for bxCAN. Clocks (HSE + PLL) and
+  the CAN cell come back within a few ms; the cell needs 11 recessive bits to resync, so the frame that woke
+  it is lost, the next one (100 ms later at 10 Hz) is received. **And on every RTC alarm a 150 ms CAN listen**
+  (EXTI11 masked meanwhile): any frame heard means stay awake. Both need the transceiver's receiver to stay
+  powered while the truck sleeps (the stock 12 V-fed transceiver with S high does); verified in the truck,
+  not on the 3.3 V bench, where the transceiver does not work.
+- On a wake: clocks, ADC and CAN back up, BLE on, IWDG back to 1 s, 30 s idle timer; the WAKE record logs
+  the source and the latency to the first frame and to the first valid door reading.
 - Consequence: no BLE while the truck sleeps. Keeping the module powered in STOP (wake on a PA10 edge) is a
   later option, decided after measuring current.
 
@@ -289,9 +307,14 @@ clock security system. If HSE fails, CAN is marked unhealthy and the CAN-silent 
 
 **CAN silent** (no frame for 2 s, the same threshold as the stock "signal received" bit [C]):
 - Doors last seen all closed: retract any board that is not retracted.
-- A door last seen open: stay deployed, raise the fault, blink the LED. After 5 minutes (configurable 1–30,
-  never off) retract once with normal protection.
+- A door last seen open: stay deployed until valid door frames return and show it closed (then the normal
+  retract). Fallback: retract once after `silent_open_retract_s`, default 30 min (300–7200 s, or 0 = never).
+  Stock retracted after 5 minutes, which in the field retracted a board while children were still getting in
+  (the kit's CAN wire was later found chewed: an intermittent bus is the likely cause).
 - After that, no automatic move until valid door frames return, and sleep is allowed.
+- Diagnostics for this (black box): CAN_SILENT, RULE_STALE, SLEEP and WAKE records, the move cause in
+  MOVE_START, BUS_HEALTH counters, and the CAN snapshot ring rolling from boot and frozen on an anomaly
+  (PROTOCOL_V2.md section 6).
 
 Stock simply holds the last door state forever [C]. The reasoning for ours: a board left out while driving is
 the worse failure, and with the bus gone nothing else can tell us the truck is moving.
@@ -443,8 +466,8 @@ Still open, with the milestone that closes each:
 5. **The kit's own CAN pair**: cap3 came from a neighbouring pair while the kit's pair was severed. Stock
    works again after the repair, so 0x245 at 500k is there [I]. Whether 0x208 (speed) is there decides the
    speed rule (M9).
-6. **PA0**: what drives the wake pin (M7). If it is not bus activity, the fallback is a 50 ms CAN listen on
-   every RTC wake.
+6. **PA0**: what drives the wake pin (M7). Bus activity wakes us anyway (EXTI11 on CAN RX, and a 150 ms
+   CAN listen on every RTC wake, section 5).
 7. **Current sensing**: shunt gain, the current at the end stop, whether PA2 is valid during a move, what
    PB15 switches (M8).
 8. **GD32 flash**: time 1,000 erases of one spare page, program 0x0000 over a programmed half-word, BSY
