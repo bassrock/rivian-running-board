@@ -1,4 +1,4 @@
-# Vendored from tools/wtctl/wtctl/client.py by tools/sync_ha_protocol.sh (repo rev e5f0cba).
+# Vendored from tools/wtctl/wtctl/client.py by tools/sync_ha_protocol.sh (repo rev 389f717).
 # Do not edit here: change the source and re-run the script.
 """High-level async client for the WT protocol v2.
 
@@ -614,8 +614,14 @@ class WTClient:
     async def can_snapshot_status(self) -> p.CanSnapshotState:
         return await self.request(MsgType.CAN_SNAPSHOT, p.CanSnapshotReq(p.SNAP_STATUS))  # type: ignore[return-value]
 
-    async def can_snapshot_read(self) -> list[p.SnapshotRecord]:
-        st = await self.can_snapshot_status()
+    async def can_snapshot_clear(self) -> p.CanSnapshotState:
+        """Drop a frozen or manual capture: back to the rolling black box (op 3)."""
+        return await self.request(MsgType.CAN_SNAPSHOT, p.CanSnapshotReq(p.SNAP_CLEAR))  # type: ignore[return-value]
+
+    async def can_snapshot_read(self, st: p.CanSnapshotState | None = None) -> list[p.SnapshotRecord]:
+        """All frames of the ring, oldest first (reading does not clear a frozen ring)."""
+        if st is None:
+            st = await self.can_snapshot_status()
         out: list[p.SnapshotRecord] = []
         idx = 0
         while idx < st.count:

@@ -117,18 +117,31 @@ struct SnapshotPanel: View {
                 Stepper("Frames before trigger: \(pre)", value: $pre, in: 0...255, step: 5)
                 Button("Arm") { session.armSnapshot(trigger: UInt16(trigger, radix: 16), pre: UInt8(pre)) }
                 Button("Refresh / read") { session.refreshSnapshot() }
+                Button("Clear (back to rolling black box)") { session.clearSnapshot() }
                 if let st = session.snapshotState {
-                    LabeledContent("State", value: "\(st.state.map { "\($0)" } ?? "?") · \(st.count) frames")
+                    LabeledContent("State", value: "\(st.state?.name ?? "state \(st.rawState)") · \(st.count) frames")
+                    if st.isFrozen || st.state == .freezing {
+                        LabeledContent("Reason", value: SnapshotReason.name(st.rawReason))
+                    }
+                    if st.hasTriggerInfo && (st.isFrozen || st.state == .armed && st.triggerAgeMs > 0) {
+                        LabeledContent("Trigger frame", value: "#\(st.triggerIndex)")
+                        LabeledContent("Trigger age", value: String(format: "%.1f s ago", Double(st.triggerAgeMs) / 1000))
+                    }
                 }
+            } footer: {
+                Text("From boot the controller records every frame in a 256-frame ring and freezes it on an anomaly (CAN-silent move, door rule timeout while deployed, checksum burst, retract right after a wake). Arming a manual capture disables automatic freezes until Clear.")
             }
             if !session.snapshot.isEmpty {
                 Section {
-                    ForEach(Array(session.snapshot.enumerated()), id: \.offset) { _, f in
+                    ForEach(Array(session.snapshot.enumerated()), id: \.offset) { i, f in
+                        let isTrigger = isTriggerFrame(i)
                         HStack {
+                            Image(systemName: "bolt.fill").font(.caption2).foregroundStyle(isTrigger ? Color.pink : Color.clear)
                             Text("\(f.tMs) ms").font(.caption.monospaced()).frame(width: 70, alignment: .leading)
                             Text(String(format: "%03X", f.id)).font(.caption.monospaced().bold())
                             Text(hexBytes(Array(f.data.prefix(Int(f.dlc))))).font(.caption.monospaced())
                         }
+                        .listRowBackground(isTrigger ? Color.pink.opacity(0.12) : nil)
                     }
                 } header: {
                     HStack {
@@ -141,9 +154,15 @@ struct SnapshotPanel: View {
         }
     }
 
+    /// The first frame at or after the trigger (only meaningful for a frozen capture).
+    private func isTriggerFrame(_ i: Int) -> Bool {
+        guard let st = session.snapshotState, st.isFrozen, st.hasTriggerInfo else { return false }
+        return i == Int(st.triggerIndex)
+    }
+
     private var csv: String {
-        "t_ms,id,dlc,data\n" + session.snapshot.map {
-            "\($0.tMs),\(String(format: "0x%03X", $0.id)),\($0.dlc),\(hexBytes(Array($0.data.prefix(Int($0.dlc)))))"
+        "t_ms,id,dlc,data,trigger\n" + session.snapshot.enumerated().map { i, f in
+            "\(f.tMs),\(String(format: "0x%03X", f.id)),\(f.dlc),\(hexBytes(Array(f.data.prefix(Int(f.dlc))))),\(isTriggerFrame(i) ? 1 : 0)"
         }.joined(separator: "\n")
     }
 }

@@ -66,8 +66,15 @@ public actor DemoDevice {
     var log: [LogRecord] = []
     var logSeq: UInt32 = 0
     var census: [CensusEntry] = []
-    var snapshotState: SnapshotStateResponse.State = .idle
+    /// Black box: rolling from boot; the demo starts with an automatic freeze to show.
+    var snapshotState: SnapshotStateResponse.State = .done
     var snapshot: [SnapshotFrame] = []
+    var snapshotReason: UInt8 = SnapshotReason.ruleTimeoutDeployed.rawValue
+    var snapshotTriggerIndex: UInt16 = 0
+    var snapshotTriggerTick: UInt32 = 0
+    var wakes: UInt32 = 2
+    var sleeps: UInt32 = 2
+    var silentEpisodes: UInt32 = 3
     var tickTask: Task<Void, Never>?
     var ticks: UInt32 = 0
 
@@ -103,8 +110,32 @@ public actor DemoDevice {
             CensusEntry(id: 0x512, count: 0, periodMs: 1000, dlc: 2, data: [0x55, 0xAA, 0, 0, 0, 0, 0, 0]),
             CensusEntry(id: 0x7E8, count: 0, periodMs: 0, dlc: 8, data: [0, 0, 0, 0, 0, 0, 0, 0]),
         ]
-        log = [LogRecord(timeS: 0, seq: 0, type: .boot, a: 1, b: initialVersion.raw)]
-        logSeq = 1
+        status.adcRestarts = 1
+        // A frozen black box: rule 1 timed out while the right board was deployed.
+        let cen = census
+        snapshot = (0..<128).map { i in
+            let e = cen[i % cen.count]
+            return SnapshotFrame(tMs: UInt32(10_000 + i * 15), id: e.id, dlc: e.dlc, data: e.data)
+        }
+        snapshotTriggerIndex = 64
+        // A history with the black-box records: sleep, CAN-edge wake, a stale rule, a snapshot.
+        log = [
+            LogRecord(timeS: 0, seq: 0, type: .boot, a: 1, b: initialVersion.raw),
+            LogRecord(timeS: 40, seq: 1, type: .canSilent, a: 1, b: 0x0201_2080),
+            LogRecord(timeS: 70, seq: 2, type: .sleep, a: 1, b: 30_012),
+            LogRecord(timeS: 3_670, seq: 3, type: .wake, a: WakeSource.canRxEdge.rawValue, b: 412 << 16 | 9),
+            LogRecord(timeS: 3_670, seq: 4, type: .canSilent, a: 0, b: 0x0201_2080),
+            LogRecord(timeS: 3_675, seq: 5, type: .door, side: 1, a: 1),
+            LogRecord(timeS: 3_675, seq: 6, type: .moveStart, side: 1, a: 1, b: MoveCause.door.rawValue),
+            LogRecord(timeS: 3_677, seq: 7, type: .moveEnd, side: 1, a: 2, b: 2400 << 16 | 1400),
+            LogRecord(timeS: 3_690, seq: 8, type: .ruleStale, side: 1, a: 1, b: 0x10 << 8 | 1),
+            LogRecord(timeS: 3_690, seq: 9, type: .snapshot, a: UInt16(SnapshotReason.ruleTimeoutDeployed.rawValue), b: 256),
+            LogRecord(timeS: 3_692, seq: 10, type: .ruleStale, side: 1, a: 0, b: 0x20 << 8 | 2),
+            LogRecord(timeS: 3_692, seq: 11, type: .door, side: 1, a: 2),
+            LogRecord(timeS: 3_692, seq: 12, type: .moveStart, side: 1, a: 2, b: MoveCause.door.rawValue),
+            LogRecord(timeS: 3_694, seq: 13, type: .moveEnd, side: 1, a: 2, b: 2380 << 16 | 1390),
+        ]
+        logSeq = UInt32(log.count)
     }
 
     /// Builds a minimal slot image with a valid descriptor (deterministic filler).
@@ -340,7 +371,7 @@ public actor DemoDevice {
             return (respType, currentStatus().encode(), nil)
         case let .move(sides, dir, _):
             guard config.mode != .disabled else { return err(.state) }
-            startMove(sides, dir)
+            startMove(sides, dir, cause: .command)
             return (respType, ok(), nil)
         case let .stop(sides):
             if sides.contains(.left) { stopSide(left: true) }
@@ -382,7 +413,10 @@ public actor DemoDevice {
         case .busHealth:
             let rules = config.rules.map { _ in RuleHealth(ageMs: 42, value: status.doors.raw, checksumFailures: 0, counterFailures: 1) }
             return (respType, BusHealth(bitrateIdx: config.bitrateIdx, fps: status.canFps, lastAgeMs: 3, rec: 0, tec: 0, lec: 0,
-                                        overruns: 2, frames: ticks * 812, rules: rules).encode(), nil)
+                                        overruns: 2, frames: ticks * 812, rules: rules,
+                                        diagnostics: BusDiagnostics(wakes: wakes, sleeps: sleeps, silentEpisodes: silentEpisodes,
+                                                                    longestSilentMs: 3_600_000,
+                                                                    staleEpisodes: config.rules.indices.map { $0 == 1 ? 1 : 0 })).encode(), nil)
         case let .canCensus(start):
             let s = Int(start)
             let entries = s < census.count ? Array(census[s..<Swift.min(census.count, s + 7)]) : []
@@ -395,10 +429,13 @@ public actor DemoDevice {
                 let e = census[i % census.count]
                 return SnapshotFrame(tMs: UInt32(i * 10), id: e.id, dlc: e.dlc, data: e.data)
             }
-            snapshotState = .done
-            return (respType, SnapshotStateResponse(state: .done, count: UInt16(snapshot.count)).encode(), nil)
+            snapshotState = .done; snapshotReason = 0; snapshotTriggerIndex = 0; snapshotTriggerTick = ticks
+            return (respType, snapshotStatus(), nil)
         case .canSnapshotStatus:
-            return (respType, SnapshotStateResponse(state: snapshotState, count: UInt16(snapshot.count)).encode(), nil)
+            return (respType, snapshotStatus(), nil)
+        case .canSnapshotClear:
+            snapshot = []; snapshotState = .rolling; snapshotReason = 0; snapshotTriggerIndex = 0
+            return (respType, snapshotStatus(), nil)
         case let .canSnapshotRead(index, max):
             let i = Int(index)
             let frames = i < snapshot.count ? Array(snapshot[i..<Swift.min(snapshot.count, i + Int(max))]) : []
@@ -524,6 +561,13 @@ public actor DemoDevice {
 
     // MARK: App simulation
 
+    private func snapshotStatus() -> [UInt8] {
+        let frozen = snapshotState == .done
+        return SnapshotStateResponse(state: snapshotState, count: UInt16(snapshot.count), reason: frozen ? snapshotReason : 0,
+                                     triggerIndex: frozen ? snapshotTriggerIndex : 0,
+                                     triggerAgeMs: frozen ? (ticks &- snapshotTriggerTick) &* 1000 : 0).encode()
+    }
+
     private func currentStatus() -> DeviceStatus {
         var s = status
         s.uptimeS = ticks
@@ -544,11 +588,11 @@ public actor DemoDevice {
         }
     }
 
-    private func startMove(_ sides: SideMask, _ dir: MoveDirection) {
+    private func startMove(_ sides: SideMask, _ dir: MoveDirection, cause: MoveCause = .door) {
         for (left, mask) in [(true, SideMask.left), (false, SideMask.right)] where sides.contains(mask) {
             let moving: MotorState = dir == .deploy ? .deploying : .retracting
             if left { status.rawStateL = moving.rawValue; status.runsL += 1 } else { status.rawStateR = moving.rawValue; status.runsR += 1 }
-            appendLog(.moveStart, side: left ? 0 : 1, a: UInt16(dir.rawValue))
+            appendLog(.moveStart, side: left ? 0 : 1, a: UInt16(dir.rawValue), b: cause.rawValue)
             Task { [weak self] in
                 try? await Task.sleep(for: .milliseconds(1400))
                 await self?.finishMove(left: left, dir: dir)
@@ -588,6 +632,11 @@ public actor DemoDevice {
         for i in census.indices {
             census[i].count &+= census[i].periodMs == 0 ? 0 : UInt32(1000 / Int(census[i].periodMs))
             census[i].data[1] = (census[i].data[1] &+ 1) & 0x0F
+        }
+        if snapshotState == .rolling {
+            let e = census[Int(ticks) % census.count]
+            snapshot.append(SnapshotFrame(tMs: ticks &* 1000, id: e.id, dlc: e.dlc, data: e.data))
+            if snapshot.count > 256 { snapshot.removeFirst(snapshot.count - 256) }
         }
         status.canFps = UInt16(800 + Int.random(in: 0...30))
         status.currentL = (status.stateL == .deploying || status.stateL == .retracting) ? 1800 : 3

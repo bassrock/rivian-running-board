@@ -223,7 +223,18 @@ final class DeviceSession {
         run {
             let st = try await self.client.snapshotStatus()
             self.snapshotState = st
-            if st.state == .done { self.snapshot = try await self.client.readSnapshot(count: Int(st.count)) }
+            // Frozen: the capture; rolling: the live black box (oldest first).
+            if st.state == .done || st.state == .rolling {
+                self.snapshot = try await self.client.readSnapshot(count: Int(st.count))
+            }
+        }
+    }
+
+    /// CAN_SNAPSHOT op 3: drop the frozen capture and go back to the rolling black box.
+    func clearSnapshot() {
+        run {
+            self.snapshot = []
+            self.snapshotState = try await self.client.clearSnapshot()
         }
     }
 

@@ -22,15 +22,19 @@ Assistant integration) does. Section numbers refer to PROTOCOL_V2.md.
 6. **Keepalive (§3).** While a subscription (STATUS, CAN, or `log --follow`) is active the client sends
    STATUS whenever 15 s passed without a request. After a resync it re-sends SUBSCRIBE_STATUS /
    CAN_SUBSCRIBE, because HELLO cleared them on the device.
-7. **CAN_SNAPSHOT responses (§6).** The op 0/1 and op 2 responses cannot be told apart by type; the client
-   decodes by the op of its own request.
-8. **Config ranges (§7).** `Config.validate()` implements exactly the CFG_COMMIT checks the spec lists
-   (`mode` ≤ 3, `bitrate_idx` ≤ 2, `max_run_ms` ≤ 3500, `silent_open_retract_s` 60..1800,
-   `max_deploys_per_min` ≤ 24, `n_rules` ≤ 12, rule `side` ≤ 2 and `csum` ≤ 1, speed `len` 1|2), the same
-   set as `tools/wtimage.py validate_config`, plus `options` ≤ 1. Plausibility limits from ARCHITECTURE §5 (over-current
-   threshold ≤ 2300, blanking ≤ 800 ms, `dead_ms` ≥ 200, dwell ≤ 10 s, 11-bit ids, values inside masks) are
-   only warnings (`Config.warnings()`, printed by `config set`). Unused rule slots are zero bytes; only the
-   first `n_rules` are shown. `options` (byte 240, bit0 = sleep disabled) must have the other bits 0.
+7. **CAN_SNAPSHOT responses (§6).** The op 0/1/3 and op 2 responses cannot be told apart by type; the client
+   decodes by the op of its own request. A 3-byte status (firmware before the black box) is accepted, with
+   `reason`/`trigger_index`/`trigger_age_ms` 0. The firmware reports a manual capture that is past its trigger as
+   state 1 (armed) with a nonzero `trigger_age_ms`; the client treats the trigger fields as meaningful in states
+   2 and 4 and in that case. `trigger_index` = `count` (the bus went silent after the trigger) is shown as
+   "trigger after the last frame".
+8. **Config ranges (§7).** `Config.validate()` implements the complete CFG_COMMIT range list of §7 (the same
+   as `tools/wtimage.py validate_config` and `fw/app/core/config.c`), including `silent_open_retract_s` 0 (never)
+   or 300..7200 (default 1800), the rule checks for the first `n_rules` rules only, and `options` bits 0 (sleep
+   disabled) and 1 (sleep without 12 V, bench only; also reported by `Config.warnings()`). The remaining
+   plausibility checks (over-current threshold ≥ 1, an enabled rule with mask 0, values outside the mask) are only
+   warnings (`Config.warnings()`, printed by `config set`). Unused rule slots are zero bytes; only the first
+   `n_rules` are shown.
 9. **LOG_READ `max` = 0.** Not used by the client (the CLI reads `max` = 1 to learn `head`/`oldest`).
 10. **Which image is "the new one" (§8).** The client compares FW_INFO `version` **and** `git` of the running
     slot with the descriptor inside the image (not the manifest strings; the manifest `git` format is not
@@ -44,3 +48,8 @@ Assistant integration) does. Section numbers refer to PROTOCOL_V2.md.
 13. **Key QR.** `wtctl keys add wt1:<serial>:<hex>` and the HA config flow accept the provisioning QR text
     of `tools/provision.py`.
 14. **Unused bits.** Unknown `caps` bits, longer structs and unknown notification types are ignored.
+15. **BUS_HEALTH extension (§6).** Decoded only when the whole extension (16 + `n_rules` bytes) is present;
+    otherwise the counters are `None` (older firmware). Bytes after it are ignored.
+16. **Event records (§6).** Unknown types and unknown cause/source/reason codes are shown raw. WAKE latencies of
+    0xFFFF are shown as "none". RULE_STALE and DOOR `side` is a config rule index, named FL/FR/RL/RR for 0..3
+    (the default rules) and `#i` beyond.

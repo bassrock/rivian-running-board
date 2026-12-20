@@ -56,8 +56,14 @@ struct SettingsView: View {
                     ForEach(Bitrate.allCases) { Text($0.name).tag($0.rawValue) }
                 }
                 NumberRow("CAN silent after", value: c.silentMs, unit: "ms")
-                NumberRow("Retract if silent & open", value: c.silentOpenRetractS, unit: "s", note: "60–1800")
+                NumberRow("Retract if silent & open", value: c.silentOpenRetractS, unit: "s", note: "0 = never, else 300–7200")
                 Toggle("Disable sleep", isOn: c.sleepDisabled)
+                Toggle(isOn: c.benchSleep) {
+                    VStack(alignment: .leading) {
+                        Text("Sleep without 12 V")
+                        Text("Bench test only").font(.caption2).foregroundStyle(.secondary)
+                    }
+                }
             } header: { Text("CAN & power") }
             Section {
                 ForEach(c.rules.indices, id: \.self) { i in

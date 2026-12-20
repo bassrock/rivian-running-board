@@ -130,6 +130,8 @@ public enum Request: Equatable, Sendable {
     case canSnapshotArm(triggerID: UInt16, pre: UInt8)
     case canSnapshotStatus
     case canSnapshotRead(index: UInt16, max: UInt8)
+    /// Op 3: drop a frozen or manual capture and go back to the rolling black box.
+    case canSnapshotClear
     case fwInfo
     case confirm
     case enterDFU
@@ -157,7 +159,7 @@ public enum Request: Equatable, Sendable {
         case .busHealth: .busHealth
         case .canCensus: .canCensus
         case .canSubscribe: .canSubscribe
-        case .canSnapshotArm, .canSnapshotStatus, .canSnapshotRead: .canSnapshot
+        case .canSnapshotArm, .canSnapshotStatus, .canSnapshotRead, .canSnapshotClear: .canSnapshot
         case .fwInfo: .fwInfo
         case .confirm: .confirm
         case .enterDFU: .enterDFU
@@ -213,6 +215,8 @@ public enum Request: Equatable, Sendable {
             w.u8(0); w.u16(trigger); w.u8(pre)
         case .canSnapshotStatus:
             w.u8(1)
+        case .canSnapshotClear:
+            w.u8(3)
         case let .canSnapshotRead(index, max):
             guard max <= 8 else { throw ProtocolError.badValue("snapshot max ≤ 8") }
             w.u8(2); w.u16(index); w.u8(max)
@@ -273,6 +277,7 @@ public enum Request: Equatable, Sendable {
             case 0: req = .canSnapshotArm(triggerID: try r.u16(), pre: try r.u8())
             case 1: req = .canSnapshotStatus
             case 2: req = .canSnapshotRead(index: try r.u16(), max: try r.u8())
+            case 3: req = .canSnapshotClear
             default: throw ProtocolError.badValue("snapshot op")
             }
         case .fwInfo: req = .fwInfo
@@ -517,7 +522,7 @@ public struct StatusFlags: OptionSet, Sendable {
     public static let imageUnconfirmed = StatusFlags(rawValue: 1 << 4)
     public static let speedValid = StatusFlags(rawValue: 1 << 5)
     public static let sessionAuth = StatusFlags(rawValue: 1 << 6)
-    /// Supply < 1.0 V: board fed from the 3.3 V debug header (bench).
+    /// Supply < 5.0 V: board fed from the 3.3 V debug header (bench); the app does not sleep while set.
     public static let no12V = StatusFlags(rawValue: 1 << 7)
 }
 
@@ -543,6 +548,8 @@ public struct DeviceStatus: WirePayload {
     public var rawFaultR: UInt8 = 0
     public var rawEndL: UInt8 = 0
     public var rawEndR: UInt8 = 0
+    /// Byte 13: times the ADC/timer/DMA chain was restarted since boot (saturates at 255).
+    public var adcRestarts: UInt8 = 0
     public var supplyDv: UInt16 = 0
     public var tempC: Int8 = 0
     public var currentL: UInt16 = 0
@@ -583,7 +590,7 @@ public struct DeviceStatus: WirePayload {
         uptimeS = try r.u32(); rawMode = try r.u8(); flags = StatusFlags(rawValue: try r.u8())
         doors = Doors(raw: try r.u8())
         rawStateL = try r.u8(); rawStateR = try r.u8(); rawFaultL = try r.u8(); rawFaultR = try r.u8()
-        rawEndL = try r.u8(); rawEndR = try r.u8(); try r.skip(1)
+        rawEndL = try r.u8(); rawEndR = try r.u8(); adcRestarts = try r.u8()
         supplyDv = try r.u16(); tempC = try r.i8(); try r.skip(1)
         currentL = try r.u16(); currentR = try r.u16(); peakL = try r.u16(); peakR = try r.u16()
         runsL = try r.u32(); runsR = try r.u32(); timeoutsL = try r.u32(); timeoutsR = try r.u32()
@@ -595,7 +602,7 @@ public struct DeviceStatus: WirePayload {
     public func encode() -> [UInt8] {
         var w = ByteWriter()
         w.u32(uptimeS); w.u8(rawMode); w.u8(flags.rawValue); w.u8(doors.raw)
-        w.u8(rawStateL); w.u8(rawStateR); w.u8(rawFaultL); w.u8(rawFaultR); w.u8(rawEndL); w.u8(rawEndR); w.u8(0)
+        w.u8(rawStateL); w.u8(rawStateR); w.u8(rawFaultL); w.u8(rawFaultR); w.u8(rawEndL); w.u8(rawEndR); w.u8(adcRestarts)
         w.u16(supplyDv); w.i8(tempC); w.u8(0)
         w.u16(currentL); w.u16(currentR); w.u16(peakL); w.u16(peakR)
         w.u32(runsL); w.u32(runsR); w.u32(timeoutsL); w.u32(timeoutsR)
@@ -628,11 +635,65 @@ public struct CfgCommitResponse: WirePayload {
 // MARK: Event log
 
 public enum EventType: UInt8, Sendable {
-    case boot = 1, door, moveStart, moveEnd, fault, canSilent, mode, cfg, ota
+    case boot = 1, door, moveStart, moveEnd, fault, canSilent, mode, cfg, ota, sleep, wake, ruleStale, snapshot
+    public var name: String {
+        switch self {
+        case .boot: "BOOT"
+        case .door: "DOOR"
+        case .moveStart: "MOVE_START"
+        case .moveEnd: "MOVE_END"
+        case .fault: "FAULT"
+        case .canSilent: "CAN_SILENT"
+        case .mode: "MODE"
+        case .cfg: "CFG"
+        case .ota: "OTA"
+        case .sleep: "SLEEP"
+        case .wake: "WAKE"
+        case .ruleStale: "RULE_STALE"
+        case .snapshot: "SNAPSHOT"
+        }
+    }
+}
+
+/// MOVE_START `b`: why the move started.
+public enum MoveCause: UInt32, Sendable {
+    case door = 0, command, canSilent, reversal, bootRecovery, speed
+    public var name: String {
+        ["door", "command", "CAN-silent rule", "reversal", "boot recovery", "speed rule"][Int(rawValue)]
+    }
+}
+
+/// WAKE `a`: what woke the device.
+public enum WakeSource: UInt16, Sendable {
+    case pa0 = 0, rtcListen, reset, canRxEdge
+    public var name: String { ["PA0", "RTC listen heard traffic", "reset/boot", "CAN RX edge"][Int(rawValue)] }
+}
+
+/// SLEEP `a`.
+public enum SleepReason: UInt16, Sendable {
+    case busIdle = 1
+    public var name: String { "bus idle" }
+}
+
+/// Black-box freeze reason: CAN_SNAPSHOT status `reason` and SNAPSHOT record `a`.
+public enum SnapshotReason: UInt8, Sendable {
+    case manual = 0, canSilentMove, ruleTimeoutDeployed, checkBurst, retractAfterWake
+    public var name: String {
+        switch self {
+        case .manual: "manual capture"
+        case .canSilentMove: "move started by the CAN-silent rule"
+        case .ruleTimeoutDeployed: "door rule timed out while deployed/deploying"
+        case .checkBurst: "≥ 5 checksum/counter failures in 1 s"
+        case .retractAfterWake: "retract within 10 s of a wake"
+        }
+    }
+    public static func name(_ raw: UInt8) -> String { SnapshotReason(rawValue: raw)?.name ?? "reason \(raw)" }
 }
 
 public struct LogRecord: WirePayload, Identifiable, Hashable {
     public static let size = 16
+    /// Latency fields of WAKE saturate at 0xFFFF, which means "none".
+    public static let latencyNone: UInt16 = 0xFFFF
     public var timeS: UInt32
     public var seq: UInt32
     public var rawType: UInt8
@@ -642,9 +703,14 @@ public struct LogRecord: WirePayload, Identifiable, Hashable {
 
     public var id: UInt32 { seq }
     public var type: EventType? { EventType(rawValue: rawType) }
+    public var typeName: String { type?.name ?? "T\(rawType)" }
 
     public init(timeS: UInt32, seq: UInt32, type: EventType, side: UInt8 = 0, a: UInt16 = 0, b: UInt32 = 0) {
         self.timeS = timeS; self.seq = seq; self.rawType = type.rawValue; self.side = side; self.a = a; self.b = b
+    }
+
+    public init(timeS: UInt32, seq: UInt32, rawType: UInt8, side: UInt8 = 0, a: UInt16 = 0, b: UInt32 = 0) {
+        self.timeS = timeS; self.seq = seq; self.rawType = rawType; self.side = side; self.a = a; self.b = b
     }
 
     init(reader r: inout ByteReader) throws {
@@ -659,27 +725,90 @@ public struct LogRecord: WirePayload, Identifiable, Hashable {
 
     public func encode() -> [UInt8] { var w = ByteWriter(); write(&w); return w.bytes }
 
+    // MARK: Typed accessors (nil when the record is of another type)
+
+    /// MOVE_START cause.
+    public var moveCause: MoveCause? { type == .moveStart ? MoveCause(rawValue: b) : nil }
+    /// WAKE source.
+    public var wakeSource: WakeSource? { type == .wake ? WakeSource(rawValue: a) : nil }
+    /// WAKE: ms from the wake to the first CAN frame (nil = none / saturated).
+    public var wakeFirstFrameMs: UInt16? {
+        guard type == .wake else { return nil }
+        let v = UInt16(truncatingIfNeeded: b)
+        return v == Self.latencyNone ? nil : v
+    }
+    /// WAKE: ms from the wake to the first valid door reading (nil = none / saturated).
+    public var wakeFirstDoorMs: UInt16? {
+        guard type == .wake else { return nil }
+        let v = UInt16(truncatingIfNeeded: b >> 16)
+        return v == Self.latencyNone ? nil : v
+    }
+    /// SLEEP: ms since the last CAN frame.
+    public var sleepIdleMs: UInt32? { type == .sleep ? b : nil }
+    /// CAN_SILENT: last accepted raw door byte of rules 0..3.
+    public var silentRawDoorBytes: [UInt8]? {
+        type == .canSilent ? (0..<4).map { UInt8(truncatingIfNeeded: b >> (8 * $0)) } : nil
+    }
+    /// RULE_STALE: true = stale, false = valid again.
+    public var ruleStale: Bool? { type == .ruleStale ? a != 0 : nil }
+    /// RULE_STALE: door value (for a stale record the last valid one).
+    public var ruleStaleDoor: DoorState? { type == .ruleStale ? DoorState(field: UInt8(truncatingIfNeeded: b)) : nil }
+    /// RULE_STALE: last raw byte.
+    public var ruleStaleRaw: UInt8? { type == .ruleStale ? UInt8(truncatingIfNeeded: b >> 8) : nil }
+    /// SNAPSHOT: freeze reason.
+    public var snapshotReason: SnapshotReason? { type == .snapshot ? SnapshotReason(rawValue: UInt8(truncatingIfNeeded: a)) : nil }
+
+    private static func ruleName(_ i: UInt8) -> String {
+        i < 4 ? "rule \(i) (\(Door(rawValue: Int(i))!.shortName))" : "rule \(i)"
+    }
+
+    private static func doorWord(_ v: DoorState) -> String { v == .open ? "open" : v == .closed ? "closed" : "invalid" }
+
+    private static func ms(_ v: UInt16?) -> String { v.map { "\($0) ms" } ?? "none" }
+
     /// Human readable summary.
     public var summary: String {
         let sideName = side == 0 ? "left" : side == 1 ? "right" : "side \(side)"
         switch type {
-        case .boot: return "Boot (reset reason \(a), fw \(FirmwareVersion(raw: b)))"
+        case .boot:
+            let rr = ResetReason(rawValue: UInt8(truncatingIfNeeded: a))?.name ?? "\(a)"
+            return "Boot (\(rr)), fw \(FirmwareVersion(raw: b))"
         case .door:
             let door = Door(rawValue: Int(side))?.shortName ?? "door \(side)"
-            let v = DoorState(field: UInt8(truncatingIfNeeded: a))
-            return "Door \(door) → \(v == .open ? "open" : v == .closed ? "closed" : "invalid")"
-        case .moveStart: return "Move start \(sideName): \(a == 1 ? "deploy" : a == 2 ? "retract" : "dir \(a)")"
+            return "Door \(door) → \(Self.doorWord(DoorState(field: UInt8(truncatingIfNeeded: a))))"
+        case .moveStart:
+            let cause = MoveCause(rawValue: b)?.name ?? "cause \(b)"
+            return "Move start \(sideName): \(a == 1 ? "deploy" : a == 2 ? "retract" : "dir \(a)") (\(cause))"
         case .moveEnd:
             let reason = EndReason(rawValue: UInt8(truncatingIfNeeded: a))?.name ?? "\(a)"
             return "Move end \(sideName): \(reason), peak \(b >> 16), \(b & 0xFFFF) ms"
         case .fault: return "Fault \(sideName): \(MotorFault(rawValue: UInt8(truncatingIfNeeded: a))?.name ?? "\(a)")"
-        case .canSilent: return a == 1 ? "CAN silent" : "CAN back"
+        case .canSilent:
+            let raw = (silentRawDoorBytes ?? []).map { String(format: "%02X", $0) }.joined(separator: " ")
+            return (a == 1 ? "CAN silent" : "CAN back") + ", last door bytes \(raw)"
         case .mode: return "Mode → \(OperatingMode(rawValue: UInt8(truncatingIfNeeded: a))?.name ?? "\(a)")"
         case .cfg: return "Config (reason \(a))"
-        case .ota: return a == 0 ? "OTA confirmed" : "OTA rollback"
+        case .ota: return (a == 0 ? "OTA confirmed" : "OTA rollback") + ", slot \(Slot(rawValue: side)?.description ?? "\(side)"), seq \(b)"
+        case .sleep:
+            return "Sleep (\(SleepReason(rawValue: a)?.name ?? "reason \(a)")), \(b) ms since last CAN frame"
+        case .wake:
+            let src = WakeSource(rawValue: a)?.name ?? "source \(a)"
+            return "Wake (\(src)): first CAN frame \(Self.ms(wakeFirstFrameMs)), first door reading \(Self.ms(wakeFirstDoorMs))"
+        case .ruleStale:
+            let door = Self.doorWord(ruleStaleDoor ?? .invalid)
+            let raw = String(format: "%02X", ruleStaleRaw ?? 0)
+            return a != 0
+                ? "\(Self.ruleName(side).capitalizedFirst) stale (last valid \(door), raw \(raw))"
+                : "\(Self.ruleName(side).capitalizedFirst) valid again (\(door), raw \(raw))"
+        case .snapshot:
+            return "Black box frozen: \(SnapshotReason.name(UInt8(truncatingIfNeeded: a))), \(b) frames in ring"
         case nil: return "Event type \(rawType) side \(side) a=\(a) b=\(b)"
         }
     }
+}
+
+private extension String {
+    var capitalizedFirst: String { prefix(1).uppercased() + dropFirst() }
 }
 
 public struct LogReadResponse: WirePayload {
@@ -722,11 +851,13 @@ public struct BusHealth: WirePayload {
     public var overruns: UInt32
     public var frames: UInt32
     public var rules: [RuleHealth]
+    /// Diagnostics extension (2026-12-19); nil when the firmware does not send it.
+    public var diagnostics: BusDiagnostics?
 
     public init(bitrateIdx: UInt8, fps: UInt16, lastAgeMs: UInt16, rec: UInt8, tec: UInt8, lec: UInt8,
-                overruns: UInt32, frames: UInt32, rules: [RuleHealth]) {
+                overruns: UInt32, frames: UInt32, rules: [RuleHealth], diagnostics: BusDiagnostics? = nil) {
         self.bitrateIdx = bitrateIdx; self.fps = fps; self.lastAgeMs = lastAgeMs; self.rec = rec; self.tec = tec
-        self.lec = lec; self.overruns = overruns; self.frames = frames; self.rules = rules
+        self.lec = lec; self.overruns = overruns; self.frames = frames; self.rules = rules; self.diagnostics = diagnostics
     }
 
     public init(payload: [UInt8]) throws {
@@ -737,6 +868,12 @@ public struct BusHealth: WirePayload {
         rules = try (0..<n).map { _ in
             RuleHealth(ageMs: try r.u16(), value: try r.u8(), checksumFailures: try r.u16(), counterFailures: try r.u16())
         }
+        if r.remaining >= 16 + n {
+            diagnostics = BusDiagnostics(wakes: try r.u32(), sleeps: try r.u32(), silentEpisodes: try r.u32(),
+                                         longestSilentMs: try r.u32(), staleEpisodes: try r.raw(n))
+        } else {
+            diagnostics = nil
+        }
     }
 
     public func encode() -> [UInt8] {
@@ -744,7 +881,26 @@ public struct BusHealth: WirePayload {
         w.u8(bitrateIdx); w.u16(fps); w.u16(lastAgeMs); w.u8(rec); w.u8(tec); w.u8(lec); w.u32(overruns); w.u32(frames)
         w.u8(UInt8(rules.count))
         for h in rules { w.u16(h.ageMs); w.u8(h.value); w.u16(h.checksumFailures); w.u16(h.counterFailures) }
+        if let d = diagnostics {
+            w.u32(d.wakes); w.u32(d.sleeps); w.u32(d.silentEpisodes); w.u32(d.longestSilentMs)
+            w.fixed(d.staleEpisodes, count: rules.count)
+        }
         return w.bytes
+    }
+}
+
+/// BUS_HEALTH diagnostics extension: sleep/wake and bus-loss counters since boot, stale episodes per rule.
+public struct BusDiagnostics: Equatable, Sendable {
+    public var wakes: UInt32
+    public var sleeps: UInt32
+    public var silentEpisodes: UInt32
+    /// Longest whole-bus silence (includes a silence still in progress).
+    public var longestSilentMs: UInt32
+    /// Per rule, saturating at 255.
+    public var staleEpisodes: [UInt8]
+    public init(wakes: UInt32, sleeps: UInt32, silentEpisodes: UInt32, longestSilentMs: UInt32, staleEpisodes: [UInt8]) {
+        self.wakes = wakes; self.sleeps = sleeps; self.silentEpisodes = silentEpisodes
+        self.longestSilentMs = longestSilentMs; self.staleEpisodes = staleEpisodes
     }
 }
 
@@ -786,14 +942,49 @@ public struct CanCensusResponse: WirePayload {
     }
 }
 
+/// CAN_SNAPSHOT op 0/1/3 response: 10 bytes (older firmware: the first 3; the rest then reads as 0).
 public struct SnapshotStateResponse: WirePayload {
-    public enum State: UInt8, Sendable { case idle = 0, armed, done }
+    public static let size = 10
+    public enum State: UInt8, Sendable {
+        case idle = 0, armed, done, rolling, freezing
+        public var name: String { ["idle", "armed", "frozen", "rolling", "freezing"][Int(rawValue)] }
+    }
     public var rawState: UInt8
     public var count: UInt16
+    /// 0 for a manual capture (and while idle/rolling), else `SnapshotReason`.
+    public var rawReason: UInt8
+    /// Index (read order, oldest first) of the first frame at or after the trigger.
+    public var triggerIndex: UInt16
+    /// Time since the trigger (0 while idle or rolling).
+    public var triggerAgeMs: UInt32
+    /// False when the device sent the old 3-byte form.
+    public var hasTriggerInfo: Bool
+
     public var state: State? { State(rawValue: rawState) }
-    public init(state: State, count: UInt16) { rawState = state.rawValue; self.count = count }
-    public init(payload: [UInt8]) throws { var r = ByteReader(payload); rawState = try r.u8(); count = try r.u16() }
-    public func encode() -> [UInt8] { var w = ByteWriter(); w.u8(rawState); w.u16(count); return w.bytes }
+    public var reason: SnapshotReason? { SnapshotReason(rawValue: rawReason) }
+    /// A frozen ring with frames to read (state 2).
+    public var isFrozen: Bool { rawState == State.done.rawValue }
+    /// The automatic black box was frozen by a trigger (not a manual capture).
+    public var isAutomatic: Bool { rawReason != 0 }
+
+    public init(state: State, count: UInt16, reason: UInt8 = 0, triggerIndex: UInt16 = 0, triggerAgeMs: UInt32 = 0) {
+        rawState = state.rawValue; self.count = count; rawReason = reason; self.triggerIndex = triggerIndex
+        self.triggerAgeMs = triggerAgeMs; hasTriggerInfo = true
+    }
+    public init(payload: [UInt8]) throws {
+        var r = ByteReader(payload)
+        rawState = try r.u8(); count = try r.u16()
+        if r.remaining >= 7 {
+            rawReason = try r.u8(); triggerIndex = try r.u16(); triggerAgeMs = try r.u32(); hasTriggerInfo = true
+        } else {
+            rawReason = 0; triggerIndex = 0; triggerAgeMs = 0; hasTriggerInfo = false
+        }
+    }
+    public func encode() -> [UInt8] {
+        var w = ByteWriter(); w.u8(rawState); w.u16(count)
+        if hasTriggerInfo { w.u8(rawReason); w.u16(triggerIndex); w.u32(triggerAgeMs) }
+        return w.bytes
+    }
 }
 
 public struct SnapshotFrame: Equatable, Sendable, Hashable {

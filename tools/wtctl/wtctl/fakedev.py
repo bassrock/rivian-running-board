@@ -92,7 +92,15 @@ class FakeDevice:
         self.status = p.Status(doors=p.Status.pack_doors(2, 2, 2, 2), state_l=4, state_r=4, supply_dv=128, temp_c=21, flags=0x01)
         self.log: list[p.LogRecord] = []
         self.log_seq = 100
-        self.snapshot_state = 0
+        # black box: rolling from boot (state 3); arm = manual capture, freeze() = automatic trigger
+        self.snapshot_state = 3
+        self.snapshot_reason = 0
+        self.snapshot_trigger_index = 0
+        self.wakes = 1
+        self.sleeps = 0
+        self.silent_episodes = 0
+        self.longest_silent_ms = 0
+        self.stale_episodes = [0, 0, 0, 0]
         self.page_buf = bytearray(b"\xff" * p.PAGE_SIZE)
         self.page_no: int | None = None
         self.page_rx = 0
@@ -150,6 +158,7 @@ class FakeDevice:
         self.status.fw_version = d.version if d else 0
         self.status.flags = (self.status.flags & ~0x10) | (0x10 if not s.confirmed else 0)
         self._log(1, 0, reset_reason, self.status.fw_version)
+        self._log(11, 0, 2, (180 << 16) | 12)  # WAKE from reset/boot: first frame 12 ms, first door 180 ms
 
     def _end_session(self) -> None:
         self.session.clear()
@@ -305,7 +314,7 @@ class FakeDevice:
                 setattr(self.status, "state_l" if side == 0 else "state_r", st)
                 if req.dir == 1:
                     setattr(self.status, "runs_l" if side == 0 else "runs_r", getattr(self.status, "runs_l" if side == 0 else "runs_r") + 1)
-                self._log(3, side, req.dir, 0)
+                self._log(3, side, req.dir, 1)  # cause: command
                 self._log(4, side, p.EndReason.TIMER, (1500 << 16) | 2600)
         return p.Ok().encode(), None
 
@@ -374,7 +383,10 @@ class FakeDevice:
 
     def _h_bus_health(self, _req: p.Msg):
         rules = [p.RuleHealth(40, 1, 0, 0) for _ in range(4)]
-        return p.BusHealth(0, 2600, 0, 0, 0, 0, 3, 123456, rules).encode(), None
+        h = p.BusHealth(0, 2600, 0, 0, 0, 0, 3, 123456, rules)
+        h.wakes, h.sleeps, h.silent_episodes, h.longest_silent_ms = self.wakes, self.sleeps, self.silent_episodes, self.longest_silent_ms
+        h.stale_episodes = list(self.stale_episodes)
+        return h.encode(), None
 
     CENSUS = [(0x100 + i * 0x11, 1000 + i, 10 * (i + 1), 8, bytes([i] * 8)) for i in range(17)]
 
@@ -394,13 +406,32 @@ class FakeDevice:
 
         return p.Ok().encode(), burst
 
+    SNAP_FRAMES = 20
+
+    def freeze(self, reason: int, trigger_index: int = 12) -> None:
+        """Automatic black-box trigger (only from the rolling state), with its SNAPSHOT record."""
+        if self.snapshot_state == 3:
+            self.snapshot_state, self.snapshot_reason, self.snapshot_trigger_index = 2, reason, trigger_index
+            self._log(13, 0, reason, trigger_index)
+
+    def _snap_status(self) -> bytes:
+        st = self.snapshot_state
+        trig = st in (2, 4)
+        return p.CanSnapshotState(
+            st, self.SNAP_FRAMES if st else 0, self.snapshot_reason, self.snapshot_trigger_index if trig else 0, 1500 if trig else 0
+        ).encode()
+
     def _h_can_snapshot(self, req: p.CanSnapshotReq):
-        n = 20
+        n = self.SNAP_FRAMES
         if req.op == p.SNAP_ARM:
-            self.snapshot_state = 2  # instantly "done" with synthetic frames
-            return p.CanSnapshotState(2, n).encode(), None
+            # instantly "done" with synthetic frames (manual: reason 0, trigger frame 0)
+            self.snapshot_state, self.snapshot_reason, self.snapshot_trigger_index = 2, 0, 0
+            return self._snap_status(), None
         if req.op == p.SNAP_STATUS:
-            return p.CanSnapshotState(self.snapshot_state, n if self.snapshot_state else 0).encode(), None
+            return self._snap_status(), None
+        if req.op == p.SNAP_CLEAR:
+            self.snapshot_state, self.snapshot_reason, self.snapshot_trigger_index = 3, 0, 0
+            return self._snap_status(), None
         if req.op == p.SNAP_READ:
             if req.max > 8:
                 raise _Err(p.ErrCode.BAD_ARG)

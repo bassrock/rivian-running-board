@@ -110,17 +110,27 @@ public struct ConfigBlob: Equatable, Sendable {
     public var weldCounts: UInt16 = 600
     public var minSupplyDv: UInt16 = 105
     public var silentMs: UInt16 = 2000
-    public var silentOpenRetractS: UInt16 = 300
+    /// 0 = never; else 300..7200 s.
+    public var silentOpenRetractS: UInt16 = 1800
     public var maxDeploysPerMin: UInt8 = 20
     public var retractDelayMs: UInt16 = 0
     /// Active rules; `n_rules` = count. Unused slots are written as zeros.
     public var rules: [DoorRule] = ConfigBlob.defaultRules
     public var speed = SpeedRule()
-    /// Byte 240: bit0 = sleep disabled; other bits must be 0.
+    /// Byte 240: bit0 = sleep disabled, bit1 = sleep allowed without 12 V (bench only); other bits must be 0.
     public var options: UInt8 = 0
     public var reserved: [UInt8] = Array(repeating: 0, count: 11)
 
     public static let optionSleepDisabled: UInt8 = 0x01
+    public static let optionBenchSleep: UInt8 = 0x02
+    public static let optionsDefined: UInt8 = optionSleepDisabled | optionBenchSleep
+    public static let silentOpenRetractRange: ClosedRange<UInt16> = 300...7200
+
+    /// Sleep even while the board has no 12 V (bench test only).
+    public var benchSleep: Bool {
+        get { options & Self.optionBenchSleep != 0 }
+        set { options = newValue ? options | Self.optionBenchSleep : options & ~Self.optionBenchSleep }
+    }
 
     public var sleepDisabled: Bool {
         get { options & Self.optionSleepDisabled != 0 }
@@ -209,13 +219,24 @@ public struct ConfigBlob: Equatable, Sendable {
         var issues: [ConfigIssue] = []
         func check(_ ok: Bool, _ field: String, _ msg: String) { if !ok { issues.append(ConfigIssue(field, msg)) } }
 
+        // The CFG_COMMIT range list (spec section 7, fw config.c), then structural checks.
         check(OperatingMode(rawValue: rawMode) != nil, "mode", "must be 0–3")
         check(bitrateIdx <= 2, "bitrate", "must be 500k, 250k or 125k")
-        check(maxRunMs <= Self.maxRunHardLimitMs, "max_run_ms", "hard maximum is 3500 ms")
-        check((60...1800).contains(silentOpenRetractS), "silent_open_retract_s", "60–1800 s")
-        check(maxDeploysPerMin <= 24, "max_deploys_per_min", "at most 24")
+        check(dwellMs <= 10000, "dwell_ms", "at most 10000 ms")
+        check((500...Self.maxRunHardLimitMs).contains(maxRunMs), "max_run_ms", "500–3500 ms")
+        check(ocCounts <= 2300, "oc_counts", "at most 2300")
+        check((5...80).contains(ocHoldMs), "oc_hold_ms", "5–80 ms")
+        check(ocBlankMs <= 800, "oc_blank_ms", "at most 800 ms")
+        check((200...2000).contains(deadMs), "dead_ms", "200–2000 ms")
+        check((100...4095).contains(weldCounts), "weld_counts", "100–4095")
+        check((90...150).contains(minSupplyDv), "min_supply_dv", "9.0–15.0 V")
+        check((500...10000).contains(silentMs), "silent_ms", "500–10000 ms")
+        check(silentOpenRetractS == 0 || Self.silentOpenRetractRange.contains(silentOpenRetractS),
+              "silent_open_retract_s", "0 (never) or 300–7200 s")
+        check((1...24).contains(maxDeploysPerMin), "max_deploys_per_min", "1–24")
         check(rules.count <= Self.maxRules, "rules", "at most 12 rules")
-        check(options & ~Self.optionSleepDisabled == 0, "options", "only bit 0 (sleep disabled) may be set")
+        check(retractDelayMs <= 10000, "retract_delay_ms", "at most 10000 ms")
+        check(options & ~Self.optionsDefined == 0, "options", "only bit 0 (sleep disabled) and bit 1 (bench sleep) may be set")
         check(reserved.count == 11, "reserved", "must be 11 bytes")
 
         for (i, r) in rules.prefix(Self.maxRules).enumerated() {
@@ -228,6 +249,8 @@ public struct ConfigBlob: Equatable, Sendable {
             check(r.rawSide <= 2, f, "side must be L, R or none")
             check(r.checksum <= 1, f, "checksum must be none or Rivian CRC-8")
             check(r.counterByte <= 7, f, "counter byte must be 0–7")
+            check(r.debounce <= 50, f, "debounce at most 50")
+            check((50...10000).contains(r.timeoutMs), f, "timeout 50–10000 ms")
         }
 
         check(speed.canID <= 0x7FF, "speed rule", "CAN id must be 11-bit")
@@ -240,12 +263,7 @@ public struct ConfigBlob: Equatable, Sendable {
     public func warnings() -> [ConfigIssue] {
         var w: [ConfigIssue] = []
         func adv(_ ok: Bool, _ field: String, _ msg: String) { if !ok { w.append(ConfigIssue(field, msg)) } }
-        adv(dwellMs <= 10000, "dwell_ms", "more than 10 s")
-        adv((1...2300).contains(ocCounts), "oc_counts", "stock threshold is 2300; it should only go down")
-        adv(ocBlankMs <= 800, "oc_blank_ms", "stock blanking is 800 ms; it should only shrink")
-        adv(deadMs >= 200, "dead_ms", "relay dead time below 200 ms")
-        adv(maxRunMs >= 100, "max_run_ms", "below 100 ms the board cannot move")
-        adv(maxDeploysPerMin >= 1, "max_deploys_per_min", "0 blocks every deploy")
+        adv(ocCounts >= 1, "oc_counts", "0 trips the over-current cut at once")
         for (i, r) in rules.prefix(Self.maxRules).enumerated() where r.enabled {
             adv(r.mask != 0, "rule \(i + 1)", "mask is 0")
             adv(r.checksum == 0 || r.byte != 0, "rule \(i + 1)", "byte 0 holds the checksum")

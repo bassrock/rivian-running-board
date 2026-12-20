@@ -12,7 +12,7 @@ import Testing
         #expect(b[6] == 0 && b[7] == 0)
         #expect(u16(b, 8) == 1000 && u16(b, 10) == 2600 && u16(b, 12) == 2300 && u16(b, 14) == 80)
         #expect(u16(b, 16) == 800 && u16(b, 18) == 200 && u16(b, 20) == 600 && u16(b, 22) == 105)
-        #expect(u16(b, 24) == 2000 && u16(b, 26) == 300 && b[28] == 20 && b[29] == 4 && u16(b, 30) == 0)
+        #expect(u16(b, 24) == 2000 && u16(b, 26) == 1800 && b[28] == 20 && b[29] == 4 && u16(b, 30) == 0)
         // Rule 0: 0x245 byte 2 FL mask 0xC0 open 0x40 closed 0x80 side L, crc8, ctr byte 1 mask 0x0F, debounce 2, enabled, 500 ms.
         #expect(Array(b[32..<48]) == [0x45, 0x02, 2, 0xC0, 0x40, 0x80, 0, 1, 1, 0x0F, 2, 1, 0xF4, 0x01, 0, 0])
         #expect(Array(b[48..<54]) == [0x45, 0x02, 2, 0x30, 0x10, 0x20])
@@ -50,10 +50,11 @@ import Testing
 
     @Test func advisoryWarnings() {
         var c = ConfigBlob.defaults
-        c.ocCounts = 3000
-        c.deadMs = 50
+        c.ocCounts = 0
+        c.speed.enabled = true
+        c.speed.scaleX100 = 0
         #expect(c.validate() == [])
-        #expect(c.warnings().map(\.field) == ["oc_counts", "dead_ms"])
+        #expect(c.warnings().map(\.field) == ["oc_counts", "speed rule"])
     }
 
     @Test func decodeChecks() {
@@ -75,10 +76,33 @@ import Testing
         }
         #expect(issues { $0.maxRunMs = 3500 }.isEmpty)
         #expect(issues { $0.maxRunMs = 3501 } == ["max_run_ms"])
-        #expect(issues { $0.silentOpenRetractS = 59 } == ["silent_open_retract_s"])
-        #expect(issues { $0.silentOpenRetractS = 1801 } == ["silent_open_retract_s"])
+        #expect(issues { $0.silentOpenRetractS = 0 }.isEmpty) // never
+        #expect(issues { $0.silentOpenRetractS = 300 }.isEmpty)
+        #expect(issues { $0.silentOpenRetractS = 7200 }.isEmpty)
+        #expect(issues { $0.silentOpenRetractS = 299 } == ["silent_open_retract_s"])
+        #expect(issues { $0.silentOpenRetractS = 60 } == ["silent_open_retract_s"])
+        #expect(issues { $0.silentOpenRetractS = 7201 } == ["silent_open_retract_s"])
         #expect(issues { $0.maxDeploysPerMin = 24 }.isEmpty)
-        #expect(issues { $0.options = 2 } == ["options"])
+        #expect(issues { $0.options = 2 }.isEmpty) // bench sleep
+        #expect(issues { $0.options = 3 }.isEmpty)
+        #expect(issues { $0.options = 4 } == ["options"])
+        // The rest of the CFG_COMMIT range list.
+        #expect(issues { $0.dwellMs = 10001 } == ["dwell_ms"])
+        #expect(issues { $0.maxRunMs = 499 } == ["max_run_ms"])
+        #expect(issues { $0.ocCounts = 2301 } == ["oc_counts"])
+        #expect(issues { $0.ocHoldMs = 4 } == ["oc_hold_ms"])
+        #expect(issues { $0.ocHoldMs = 81 } == ["oc_hold_ms"])
+        #expect(issues { $0.ocBlankMs = 801 } == ["oc_blank_ms"])
+        #expect(issues { $0.deadMs = 199 } == ["dead_ms"])
+        #expect(issues { $0.deadMs = 2001 } == ["dead_ms"])
+        #expect(issues { $0.weldCounts = 99 } == ["weld_counts"])
+        #expect(issues { $0.weldCounts = 4096 } == ["weld_counts"])
+        #expect(issues { $0.minSupplyDv = 89 } == ["min_supply_dv"])
+        #expect(issues { $0.minSupplyDv = 151 } == ["min_supply_dv"])
+        #expect(issues { $0.silentMs = 499 } == ["silent_ms"])
+        #expect(issues { $0.silentMs = 10001 } == ["silent_ms"])
+        #expect(issues { $0.maxDeploysPerMin = 0 } == ["max_deploys_per_min"])
+        #expect(issues { $0.retractDelayMs = 10001 } == ["retract_delay_ms"])
         #expect(issues { $0.maxDeploysPerMin = 25 } == ["max_deploys_per_min"])
         #expect(issues { $0.bitrateIdx = 3 } == ["bitrate"])
         #expect(issues { $0.rawMode = 4 } == ["mode"])
@@ -98,6 +122,21 @@ import Testing
         #expect(ruleIssues { $0.byte = 8 } >= 1)
         #expect(ruleIssues { $0.canID = 0x800 } == 1)
         #expect(ruleIssues { $0.checksum = 2 } == 1)
+        #expect(ruleIssues { $0.debounce = 51 } == 1)
+        #expect(ruleIssues { $0.timeoutMs = 49 } == 1)
+        #expect(ruleIssues { $0.timeoutMs = 10001 } == 1)
+    }
+
+    @Test func optionsBits() throws {
+        var c = ConfigBlob.defaults
+        #expect(!c.sleepDisabled && !c.benchSleep)
+        c.benchSleep = true
+        #expect(c.options == 0x02 && c.encode()[240] == 0x02)
+        c.sleepDisabled = true
+        #expect(c.options == 0x03)
+        c.benchSleep = false
+        #expect(c.options == 0x01)
+        #expect(try ConfigBlob(bytes: c.encode()).sleepDisabled)
     }
 }
 

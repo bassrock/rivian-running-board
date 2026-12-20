@@ -60,7 +60,11 @@
       "temperature": { "name": "Temperature" },
       "runs_left": { "name": "Left runs" },
       "runs_right": { "name": "Right runs" },
-      "can_fps": { "name": "CAN frame rate" }
+      "can_fps": { "name": "CAN frame rate" },
+      "adc_restarts": { "name": "ADC restarts" },
+      "last_wake_latency": { "name": "Last wake door latency" },
+      "silent_episodes": { "name": "CAN silent episodes" },
+      "wakes": { "name": "Wakes from sleep" }
     },
     "button": {
       "deploy_left": { "name": "Deploy left" },

@@ -103,6 +103,11 @@ public extension DeviceClient {
         try SnapshotStateResponse(payload: try await send(.canSnapshotArm(triggerID: triggerID, pre: pre)))
     }
 
+    /// Op 3: drop the frozen/manual capture and restart the rolling black box.
+    func clearSnapshot() async throws -> SnapshotStateResponse {
+        try SnapshotStateResponse(payload: try await send(.canSnapshotClear))
+    }
+
     func snapshotStatus() async throws -> SnapshotStateResponse {
         try SnapshotStateResponse(payload: try await send(.canSnapshotStatus))
     }

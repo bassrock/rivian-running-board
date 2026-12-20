@@ -30,8 +30,26 @@ async def test_poll_reads_fw_info_once_per_connection(fake, key):
     assert data.fw_info.running_slot == p.SLOT_A and data.hello.serial == "WTTB01234567890"
     n = fake.counters["executed"]
     await dev.poll()
-    assert fake.counters["executed"] == n + 1  # STATUS only
+    assert fake.counters["executed"] == n + 2  # STATUS and BUS_HEALTH; no new log records, so no LOG_READ
     assert len(made) == 1
+    await dev.shutdown()
+
+
+async def test_poll_reads_health_and_new_log_records(fake, key):
+    dev, _ = make(fake, key, idle_disconnect=0)
+    data = await dev.poll()
+    assert data.bus_health.has_extension and data.bus_health.wakes == 1
+    assert [r.type for r in data.events] == [1, 11] and data.last_wake.wake_door_ms == 180
+    fake._log(12, 1, 1, (0x10 << 8) | 1)  # RULE_STALE FR
+    fake._log(11, 0, 3, (250 << 16) | 3)
+    data = await dev.poll()
+    assert [r.type for r in data.events] == [1, 11, 12, 11]  # only the new records were read
+    assert data.last_wake.a == 3 and data.last_wake.wake_door_ms == 250
+    for i in range(40):
+        fake._log(7, 0, 0, i)
+    data = await dev.poll()
+    assert len(data.events) == 32 and data.events[-1].b == 39  # capped at LOG_KEEP
+    assert data.last_wake.wake_door_ms == 250  # kept although it scrolled out of the buffer
     await dev.shutdown()
 
 

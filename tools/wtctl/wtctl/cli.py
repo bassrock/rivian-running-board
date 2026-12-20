@@ -127,6 +127,7 @@ def _status_text(s: p.Status) -> str:
         f"lec={s.can_lec} {p.BITRATES.get(s.bitrate_idx, '?')} bit/s"
         + (f"  speed {s.speed_kph:.1f} km/h" if s.speed_kph is not None else "")
         + f"\nflags  {flags}"
+        + (f"  adc_restarts={_sat(s.adc_restarts, 255)}" if s.adc_restarts else "")
     )
 
 
@@ -188,7 +189,7 @@ async def cmd_log(args: argparse.Namespace) -> None:
     async with _session(args) as c:
         def show(r: p.LogRecord) -> None:
             if args.json:
-                print(json.dumps(r.to_dict() | {"text": r.describe()}))
+                print(json.dumps(r.to_dict() | {"type_name": r.type_name, "text": r.describe()} | r.details()))
             else:
                 print(f"#{r.seq:<7} t+{r.time_s:>6}s  {r.type_name:<10} {r.describe()}")
 
@@ -212,12 +213,43 @@ async def cmd_log(args: argparse.Namespace) -> None:
                 last = r.seq
 
 
+def _sat(v: int, cap: int = 0xFFFF) -> str:
+    return f"{v}+" if v >= cap else str(v)
+
+
+def health_text(h: p.BusHealth) -> str:
+    """Human-readable BUS_HEALTH (wtctl health)."""
+    lines = [
+        f"bitrate      {p.BITRATES.get(h.bitrate_idx, '?')} bit/s",
+        f"frames/s     {h.fps}",
+        f"last frame   {'none' if h.last_age_ms >= 0xFFFF else _sat(h.last_age_ms) + ' ms ago'}",
+        f"errors       rec={h.rec} tec={h.tec} lec={h.lec}  overruns={h.overruns}",
+        f"frames       {h.frames}",
+    ]
+    if h.has_extension:
+        lines += [
+            f"wakes        {h.wakes}",
+            f"sleeps       {h.sleeps}",
+            f"bus silent   {h.silent_episodes} episodes, longest {p._ms(h.longest_silent_ms or 0)}",
+        ]
+    else:
+        lines.append("(firmware without the sleep/wake/silent counters)")
+    lines.append("rules        age      value     csum_fail ctr_fail" + ("  stale" if h.has_extension else ""))
+    for i, r in enumerate(h.rules):
+        age = "never" if r.age_ms >= 0xFFFF else f"{r.age_ms} ms"
+        row = f"  {p._rule_name(i):<10} {age:<8} {p._enum_name(p.DoorState, r.val):<9} {_sat(r.csum_fail):<9} {_sat(r.ctr_fail):<8}"
+        if h.has_extension and h.stale_episodes is not None and i < len(h.stale_episodes):
+            row += f" {_sat(h.stale_episodes[i], 255)}"
+        lines.append(row.rstrip())
+    return "\n".join(lines)
+
+
 async def cmd_health(args: argparse.Namespace) -> None:
     async with _session(args) as c:
         h = await c.bus_health()
         d = h.to_dict()
         d["bitrate"] = p.BITRATES.get(h.bitrate_idx, "?")
-        _out(args, d)
+        _out(args, d, health_text(h))
 
 
 def _can_hex(data: bytes, dlc: int | None = None) -> str:
@@ -250,16 +282,48 @@ async def cmd_can(args: argparse.Namespace) -> None:
                 with contextlib.suppress(Exception):
                     await c.can_subscribe([])
         elif args.action == "snapshot":
+            if args.clear:
+                st = await c.can_snapshot_clear()
+                _out(args, st.to_dict(), f"cleared: {st.describe()}")
+                return
             if args.arm or args.trigger is not None:
                 trig = int(args.trigger, 16) if args.trigger else 0xFFFF
                 st = await c.can_snapshot_arm(trig, args.pre)
-                print(f"armed: state={p.SNAP_STATES.get(st.state)} count={st.count}", file=sys.stderr)
+                print(f"armed: {st.describe()}", file=sys.stderr)
                 while st.state == 1:
                     await asyncio.sleep(1)
                     st = await c.can_snapshot_status()
-            recs = await c.can_snapshot_read()
-            rows = [{"t_ms": r.t_ms, "id": f"0x{r.id:03x}", "dlc": r.dlc, "data": _can_hex(r.data, r.dlc)} for r in recs]
-            _out(args, rows, "\n".join(f"{r['t_ms']:>8}  {r['id']}  [{r['dlc']}] {r['data']}" for r in rows) or "snapshot empty")
+            else:
+                st = await c.can_snapshot_status()
+            if args.status:
+                _out(args, st.to_dict(), st.describe())
+                return
+            recs = await c.can_snapshot_read(st)
+            _out(args, snapshot_rows(st, recs), snapshot_text(st, recs))
+
+
+def snapshot_rows(st: p.CanSnapshotState, recs: list[p.SnapshotRecord]) -> dict[str, Any]:
+    frames = [
+        {"t_ms": r.t_ms, "id": f"0x{r.id:03x}", "dlc": r.dlc, "data": _can_hex(r.data, r.dlc)}
+        | ({"trigger": True} if st.has_trigger and i == st.trigger_index else {})
+        for i, r in enumerate(recs)
+    ]
+    return {"status": st.to_dict(), "frames": frames}
+
+
+def snapshot_text(st: p.CanSnapshotState, recs: list[p.SnapshotRecord]) -> str:
+    """wtctl can snapshot: a status line, then the frames oldest first; the trigger frame is marked '>'."""
+    lines = [f"# {st.describe()}"]
+    t0 = recs[st.trigger_index].t_ms if st.has_trigger and st.trigger_index < len(recs) else None
+    for i, r in enumerate(recs):
+        mark = ">" if t0 is not None and i == st.trigger_index else " "
+        rel = f" {r.t_ms - t0:+7d}" if t0 is not None else ""
+        lines.append(f"{mark}{i:>4} {r.t_ms:>9}{rel}  0x{r.id:03x}  [{r.dlc}] {_can_hex(r.data, r.dlc)}")
+    if st.has_trigger and recs and st.trigger_index >= len(recs):
+        lines.append(">      (trigger after the last frame: no frames since)")
+    if not recs:
+        lines.append("snapshot empty")
+    return "\n".join(lines)
 
 
 async def cmd_fw_info(args: argparse.Namespace) -> None:
@@ -383,6 +447,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--arm", action="store_true", help="snapshot: arm now (trigger immediately)")
     s.add_argument("--trigger", help="snapshot: arm with this hex trigger id")
     s.add_argument("--pre", type=int, default=32, help="snapshot: frames before the trigger")
+    s.add_argument("--status", action="store_true", help="snapshot: only show the black-box state")
+    s.add_argument("--clear", action="store_true", help="snapshot: drop the capture, back to the rolling black box")
     s.set_defaults(func=cmd_can)
 
     sub.add_parser("health", help="CAN bus health").set_defaults(func=cmd_health)

@@ -39,11 +39,19 @@ wtctl deploy|retract [left|right|both] [--force];  wtctl stop [side]
 wtctl mode auto|manual|observe|disabled
 wtctl config show | set dwell_ms=1500 'rules[0].debounce=3' speed.enabled=1 | defaults
 wtctl log [-n 20] [--follow]
-wtctl health;  wtctl can census | can watch 245 208 | can snapshot [--arm | --trigger 245 --pre 32]
+wtctl health;  wtctl can census | can watch 245 208 | can snapshot [--arm | --trigger 245 --pre 32 | --status | --clear]
 wtctl fw-info;  wtctl ota wt-fw-0.2.0.zip;  wtctl confirm;  wtctl reboot
 ```
 
 Global options: `--tcp localhost:7590` (simulator), `--address/-a`, `--key`, `--json`, `-v`.
+
+`log` decodes every record type, including SLEEP, WAKE (source and the ms to the first CAN frame and to the
+first valid door reading), RULE_STALE, SNAPSHOT, the MOVE_START cause and the last raw door bytes of
+CAN_SILENT; `--json` adds the decoded fields. `health` adds the sleep/wake/silent-episode counters and the
+stale episodes per rule when the firmware sends them. `can snapshot` reads the black box (rolling from boot,
+frozen automatically on an anomaly): a status line with the trigger reason, then the frames oldest first with
+the trigger frame marked `>` and times relative to it; `--status` only shows the state, `--clear` returns to
+the rolling black box (op 3).
 
 `ota` runs the whole §8 flow (ENTER_DFU, reconnect, DFU_INFO, PAGE_CRCS resume, per-page retry, FINISH with
 the HMAC tag, BOOT, reconnect, version check, CONFIRM). It can be interrupted and run again, from any

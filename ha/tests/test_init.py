@@ -157,3 +157,44 @@ async def test_unload(hass, enable_bluetooth, entry, transports):
     await setup(hass, entry)
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert entry.state is ConfigEntryState.NOT_LOADED
+
+
+async def test_wake_and_bus_diagnostic_sensors(hass, enable_bluetooth, entry, transports, fake):
+    fake.silent_episodes = 3
+    fake.longest_silent_ms = 42000
+    fake.stale_episodes = [1, 0, 0, 2]
+    await setup(hass, entry)
+    lat = hass.states.get(f"sensor.{DEV}_last_wake_door_latency")
+    assert lat.state == "180"  # fake boot WAKE record: first valid door 180 ms, first frame 12 ms
+    assert lat.attributes["source"] == "reset/boot" and lat.attributes["first_can_frame_ms"] == 12
+    sil = hass.states.get(f"sensor.{DEV}_can_silent_episodes")
+    assert sil.state == "3" and sil.attributes["stale_episodes"] == [1, 0, 0, 2]
+    assert sil.attributes["longest_silent_ms"] == 42000
+    assert hass.states.get(f"sensor.{DEV}_wakes_from_sleep").state == "1"
+    reg = er.async_get(hass)
+    assert reg.async_get(f"sensor.{DEV}_adc_restarts").disabled_by is not None
+
+    # a later wake (CAN RX edge, no valid door reading) is picked up incrementally by the next poll
+    fake._log(10, 0, 1, 30000)
+    fake._log(11, 0, 3, (0xFFFF << 16) | 9)
+    fake.wakes = 2
+    coord = entry.runtime_data
+    await coord.async_refresh()
+    await hass.async_block_till_done()
+    lat = hass.states.get(f"sensor.{DEV}_last_wake_door_latency")
+    assert lat.state == "unknown" and lat.attributes["source"] == "CAN RX edge"
+    assert hass.states.get(f"sensor.{DEV}_wakes_from_sleep").state == "2"
+    assert [r.type for r in coord.data.events][-2:] == [10, 11]
+
+
+async def test_diagnostics_new_sections(hass, enable_bluetooth, entry, transports, fake):
+    await setup(hass, entry)
+    fake.freeze(2, trigger_index=7)
+    d = await async_get_config_entry_diagnostics(hass, entry)
+    assert d["bus_health"]["wakes"] == 1 and d["bus_health"]["stale_episodes"] == [0, 0, 0, 0]
+    assert d["can_snapshot"]["state"] == "frozen"
+    assert d["can_snapshot"]["reason"] == "door rule timed out while deployed"
+    assert d["can_snapshot"]["trigger_index"] == 7
+    assert d["last_wake"]["source"] == "reset/boot" and d["last_wake"]["first_door_ms"] == 180
+    assert [e["type_name"] for e in d["events"]][:2] == ["BOOT", "WAKE"]
+    assert "status" in d and "adc_restarts" in d["status"]

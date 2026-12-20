@@ -21,6 +21,7 @@ import Testing
         .canSnapshotArm(triggerID: 0xFFFF, pre: 255),
         .canSnapshotStatus,
         .canSnapshotRead(index: 300, max: 8),
+        .canSnapshotClear,
         .fwInfo, .confirm, .enterDFU, .reboot,
         .subscribeStatus(true), .subscribeStatus(false),
         .dfuInfo,
@@ -49,6 +50,8 @@ import Testing
         #expect(try Request.logRead(from: 1, max: 7).payload() == [1, 0, 0, 0, 7])
         #expect(try Request.canSnapshotArm(triggerID: 0x245, pre: 10).payload() == [0, 0x45, 0x02, 10])
         #expect(try Request.canSnapshotRead(index: 2, max: 8).payload() == [2, 2, 0, 8])
+        #expect(try Request.canSnapshotClear.payload() == [3])
+        #expect(Request.canSnapshotClear.type == .canSnapshot)
         #expect(try Request.pageEnd(page: 1, crc32: 0xAABBCCDD).payload() == [1, 0, 0xDD, 0xCC, 0xBB, 0xAA])
         #expect(try Request.canSubscribe([CanSubscription(id: 0x208, changeMask: [0, 0, 0, 0, 0, 0, 0xFF, 0xFF], minIntervalMs: 250)]).payload()
             == [1, 0x08, 0x02, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 250, 0])
@@ -128,7 +131,7 @@ import Testing
         func put32(_ o: Int, _ v: UInt32) { for i in 0..<4 { b[o + i] = UInt8((v >> (8 * UInt32(i))) & 0xFF) } }
         put32(0, 3600); b[4] = 1; b[5] = 0b0101_0001; b[6] = 0x6A
         b[7] = 2; b[8] = 4; b[9] = 1; b[10] = 0; b[11] = 2; b[12] = 1
-        put16(14, 127); b[16] = 0xF6 // -10 °C
+        b[13] = 7; put16(14, 127); b[16] = 0xF6 // -10 °C
         put16(18, 11); put16(20, 12); put16(22, 2300); put16(24, 2400)
         put32(26, 1000); put32(30, 1001); put32(34, 5); put32(38, 6)
         put16(42, 800); put16(44, 65535); b[46] = 3; b[47] = 4; put16(48, 1234)
@@ -153,6 +156,7 @@ import Testing
         #expect(s.speedKphX100 == 1234 && s.speedKph == 12.34)
         #expect(s.fwVersion.description == "1.2.3")
         #expect(s.logHead == 99 && s.bitrateIdx == 1)
+        #expect(s.adcRestarts == 7)
         #expect(s.hasFault)
         #expect(s.encode() == b)
         // Append-only.
@@ -181,7 +185,6 @@ import Testing
         try rt(PageCRCsResponse(first: 0, crcs: (0..<32).map { UInt32($0) }), size: 131)
         try rt(PageEndResponse(page: 9, status: .missingFrags, missing: 0b1010_0000), size: 4)
         try rt(FinishResponse(status: .descriptor), size: 1)
-        try rt(SnapshotStateResponse(state: .armed, count: 300), size: 3)
     }
 
     @Test func logRead() throws {
@@ -191,10 +194,86 @@ import Testing
         #expect(recs[0].summary.contains("Overcurrent"))
     }
 
+    @Test func eventTypesAndSummaries() throws {
+        func rec(_ t: UInt8, side: UInt8 = 0, a: UInt16 = 0, b: UInt32 = 0) -> LogRecord {
+            LogRecord(timeS: 1, seq: 2, rawType: t, side: side, a: a, b: b)
+        }
+        // MOVE_START cause
+        let ms = rec(3, side: 1, a: 1, b: 2)
+        #expect(ms.moveCause == .canSilent && ms.summary == "Move start right: deploy (CAN-silent rule)")
+        #expect(rec(3, a: 2, b: 4).summary.contains("retract (boot recovery)"))
+        #expect(rec(3, a: 1, b: 9).summary.contains("cause 9"))
+        // CAN_SILENT last raw door bytes
+        let cs = rec(6, a: 1, b: 0x8040_2010)
+        #expect(cs.silentRawDoorBytes == [0x10, 0x20, 0x40, 0x80])
+        #expect(cs.summary == "CAN silent, last door bytes 10 20 40 80")
+        #expect(rec(6, a: 0).summary.hasPrefix("CAN back"))
+        // OTA slot + seq
+        #expect(rec(9, side: 1, a: 1, b: 7).summary == "OTA rollback, slot B, seq 7")
+        // SLEEP
+        let sl = rec(10, a: 1, b: 30_123)
+        #expect(sl.type == .sleep && sl.sleepIdleMs == 30_123 && sl.summary == "Sleep (bus idle), 30123 ms since last CAN frame")
+        // WAKE: b = first frame (low) | first door (high)
+        let wk = rec(11, a: 3, b: 450 << 16 | 12)
+        #expect(wk.wakeSource == .canRxEdge && wk.wakeFirstFrameMs == 12 && wk.wakeFirstDoorMs == 450)
+        #expect(wk.summary == "Wake (CAN RX edge): first CAN frame 12 ms, first door reading 450 ms")
+        let wkNone = rec(11, a: 1, b: 0xFFFF_FFFF)
+        #expect(wkNone.wakeFirstFrameMs == nil && wkNone.wakeFirstDoorMs == nil && wkNone.summary.contains("first CAN frame none"))
+        #expect(rec(11, a: 0).wakeSource == .pa0 && rec(11, a: 2).wakeSource == .reset)
+        // RULE_STALE
+        let st = rec(12, side: 2, a: 1, b: 0x41 << 8 | 1)
+        #expect(st.ruleStale == true && st.ruleStaleDoor == .open && st.ruleStaleRaw == 0x41)
+        #expect(st.summary == "Rule 2 (RL) stale (last valid open, raw 41)")
+        #expect(rec(12, side: 5, a: 0, b: 0x80 << 8 | 2).summary == "Rule 5 valid again (closed, raw 80)")
+        // SNAPSHOT
+        let sn = rec(13, a: 4, b: 200)
+        #expect(sn.snapshotReason == .retractAfterWake && sn.summary == "Black box frozen: retract within 10 s of a wake, 200 frames in ring")
+        // Typed accessors are nil on other types; unknown types are raw.
+        #expect(sn.wakeSource == nil && wk.moveCause == nil && ms.ruleStale == nil)
+        #expect(rec(14, side: 1, a: 2, b: 3).summary == "Event type 14 side 1 a=2 b=3")
+        #expect(rec(14).typeName == "T14" && wk.typeName == "WAKE")
+        try rt(wk, size: 16)
+    }
+
     @Test func busHealth() throws {
         let rules = (0..<12).map { RuleHealth(ageMs: UInt16($0) * 10, value: 0xAA, checksumFailures: UInt16($0), counterFailures: 65535) }
-        try rt(BusHealth(bitrateIdx: 0, fps: 812, lastAgeMs: 3, rec: 1, tec: 0, lec: 5, overruns: 9, frames: 123_456, rules: rules),
-               size: 17 + 7 * 12)
+        // Older firmware: no diagnostics extension.
+        let old = BusHealth(bitrateIdx: 0, fps: 812, lastAgeMs: 3, rec: 1, tec: 0, lec: 5, overruns: 9, frames: 123_456, rules: rules)
+        try rt(old, size: 17 + 7 * 12)
+        #expect(try BusHealth(payload: old.encode()).diagnostics == nil)
+        // With the extension: 33 + 8n ≤ 129 B.
+        var new = old
+        new.diagnostics = BusDiagnostics(wakes: 5, sleeps: 6, silentEpisodes: 7, longestSilentMs: 90_000,
+                                         staleEpisodes: (0..<12).map { UInt8($0) })
+        try rt(new, size: 33 + 8 * 12)
+    }
+
+    @Test func busHealthExtensionLayout() throws {
+        // Firmware layout (app.c T_BUS_HEALTH) with one rule.
+        var b: [UInt8] = [1, 0x10, 0x00, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+        b += [0x20, 0x00, 2, 0, 0, 0, 0]                    // rule 0
+        b += [3, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0x10, 0x27, 0, 0, 0xFF] // wakes 3, sleeps 2, silent 4, 10000 ms, stale 255
+        let h = try BusHealth(payload: b)
+        #expect(h.rules.count == 1 && h.rules[0].ageMs == 0x20)
+        #expect(h.diagnostics == BusDiagnostics(wakes: 3, sleeps: 2, silentEpisodes: 4, longestSilentMs: 10000, staleEpisodes: [255]))
+        #expect(try BusHealth(payload: b + [9, 9, 9]).diagnostics == h.diagnostics) // longer than known
+        #expect(try BusHealth(payload: Array(b.prefix(b.count - 1))).diagnostics == nil) // partial extension ignored
+    }
+
+    @Test func snapshotState() throws {
+        let s = SnapshotStateResponse(state: .done, count: 256, reason: SnapshotReason.ruleTimeoutDeployed.rawValue,
+                                      triggerIndex: 191, triggerAgeMs: 12_345)
+        try rt(s, size: 10)
+        #expect(s.encode() == [2, 0x00, 0x01, 2, 191, 0, 0x39, 0x30, 0, 0])
+        #expect(s.isFrozen && s.isAutomatic && s.reason == .ruleTimeoutDeployed && s.state?.name == "frozen")
+        for (raw, st) in [(3, SnapshotStateResponse.State.rolling), (4, .freezing), (0, .idle), (1, .armed)] {
+            #expect(try SnapshotStateResponse(payload: [UInt8(raw), 0, 0, 0, 0, 0, 0, 0, 0, 0]).state == st)
+        }
+        // Old 3-byte form.
+        let old = try SnapshotStateResponse(payload: [1, 0x2C, 0x01])
+        #expect(old.state == .armed && old.count == 300 && !old.hasTriggerInfo && old.triggerIndex == 0 && old.rawReason == 0)
+        #expect(old.encode() == [1, 0x2C, 0x01])
+        #expect(SnapshotReason.name(9) == "reason 9")
     }
 
     @Test func census() throws {

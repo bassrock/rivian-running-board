@@ -25,6 +25,7 @@ REQUEST_SAMPLES = [
     (M.CAN_SNAPSHOT, p.CanSnapshotReq(p.SNAP_ARM, trigger_id=0x245, pre=200), 4),
     (M.CAN_SNAPSHOT, p.CanSnapshotReq(p.SNAP_STATUS), 1),
     (M.CAN_SNAPSHOT, p.CanSnapshotReq(p.SNAP_READ, index=300, max=8), 4),
+    (M.CAN_SNAPSHOT, p.CanSnapshotReq(p.SNAP_CLEAR), 1),
     (M.FW_INFO, p.Empty(), 0),
     (M.CONFIRM, p.Empty(), 0),
     (M.ENTER_DFU, p.Empty(), 0),
@@ -89,6 +90,11 @@ RESPONSE_SAMPLES = [
     (M.CFG_COMMIT, p.CfgCommitResp(0, 2), 2),
     (M.LOG_READ, p.LogReadResp(500, 100, [p.LogRecord(i, 100 + i, 4, 1, 2, 0x05DC0A28) for i in range(7)]), 121),
     (M.BUS_HEALTH, p.BusHealth(0, 2600, 3, 1, 2, 3, 4, 5, [p.RuleHealth(65535, 1, 2, 3)] * 12), 17 + 84),
+    (
+        M.BUS_HEALTH,
+        p.BusHealth(0, 2600, 3, 1, 2, 3, 4, 5, [p.RuleHealth(65535, 1, 2, 3)] * 12, 7, 6, 3, 61000, list(range(12))),
+        33 + 8 * 12,
+    ),
     (M.CAN_CENSUS, p.CanCensusResp(63, 7, [p.CensusEntry(0x245, 99, 100, 5, bytes(range(8)))] * 7), 122),
     (M.FW_INFO, p.FwInfo(1, 0x000100, slot, p.SlotInfo(), 3, 42), 50),
     (M.DFU_INFO, p.DfuInfo(1, 0x08010000, 51200, 1024), 11),
@@ -193,7 +199,7 @@ def test_config_defaults_layout():
     blob = p.Config.defaults().to_bytes()
     assert len(blob) == 256
     assert struct.unpack_from("<HHHBB", blob, 0) == (0x4643, 1, 256, 0, 0)
-    assert struct.unpack_from("<HHHHHHHHHHBBH", blob, 8) == (1000, 2600, 2300, 80, 800, 200, 600, 105, 2000, 300, 20, 4, 0)
+    assert struct.unpack_from("<HHHHHHHHHHBBH", blob, 8) == (1000, 2600, 2300, 80, 800, 200, 600, 105, 2000, 1800, 20, 4, 0)
     # rule 1 = FR
     r1 = struct.unpack_from("<HBBBBBBBBBBHH", blob, 32 + 16)
     assert r1 == (0x245, 2, 0x30, 0x10, 0x20, 1, 1, 1, 0x0F, 2, 1, 500, 0)
@@ -230,6 +236,8 @@ def test_config_set_paths_and_validation():
     c.rules[5].mask = 0x01
     c.rules[5].v_open = 1
     c.rules[5].side = 0
+    assert "rules[4].timeout_ms" in " ".join(c.validate())  # rules up to n_rules are range-checked
+    c.rules[4].timeout_ms = c.rules[5].timeout_ms = 500
     assert c.validate() == []
     back = p.Config.from_bytes(c.to_bytes())
     assert back == c
@@ -237,14 +245,14 @@ def test_config_set_paths_and_validation():
     c.set("silent_open_retract_s", 30)
     c.set("max_deploys_per_min", 25)
     c.set("speed.len", 3)
-    c.set("options", 2)
+    c.set("options", 4)
     errs = " ".join(c.validate())
     for k in ("max_run_ms", "silent_open_retract_s", "max_deploys_per_min", "speed.len", "options"):
         assert k in errs
-    assert "speed.byte+len" in " ".join(c.warnings())
+    assert "speed.byte+len" in errs
     c2 = p.Config.defaults()
-    c2.set("dead_ms", 50)
-    assert c2.validate() == [] and "dead_ms" in c2.warnings()[0]
+    c2.set("oc_counts", 0)
+    assert c2.validate() == [] and "oc_counts" in c2.warnings()[0]
     with pytest.raises(p.ConfigError):
         c.check()
     with pytest.raises(p.ConfigError):
@@ -318,3 +326,131 @@ def test_bundle_sha_mismatch():
         zf.writestr("manifest.json", json.dumps({"version": "0.3.0", "hw_id": 3445, "slots": {"A": {"file": "app_slotA.bin", "size": len(a), "sha256": "00" * 32}}}))
     with pytest.raises(p.ProtocolError, match="sha256"):
         p.parse_bundle(buf.getvalue())
+
+
+# ---------------------------------------------------------------- 2026-12-19 protocol additions
+
+
+def test_status_byte13_adc_restarts():
+    s = _status()
+    s.adc_restarts = 7
+    enc = s.encode()
+    assert enc[13] == 7
+    d = p.Status.decode(enc)
+    assert d.adc_restarts == 7 and d.to_dict()["adc_restarts"] == 7
+
+
+def test_bus_health_extension_layout():
+    rules = [p.RuleHealth(40, 1, 0, 2), p.RuleHealth(0xFFFF, 0, 0xFFFF, 0)]
+    old = p.BusHealth(0, 2600, 5, 0, 0, 0, 1, 99, rules)
+    enc_old = old.encode()
+    assert len(enc_old) == 17 + 14
+    d = p.BusHealth.decode(enc_old)
+    assert not d.has_extension and d.wakes is None and "wakes" not in d.to_dict()
+    # firmware layout: header, rules, then wakes, sleeps, silent_episodes, longest_silent_ms, stale per rule
+    enc = enc_old + struct.pack("<IIII", 12, 11, 4, 95000) + bytes([3, 255])
+    d = p.BusHealth.decode(enc)
+    assert (d.wakes, d.sleeps, d.silent_episodes, d.longest_silent_ms, d.stale_episodes) == (12, 11, 4, 95000, [3, 255])
+    assert d.encode() == enc and d.to_dict()["stale_episodes"] == [3, 255]
+    assert p.BusHealth.decode(enc + b"\x01\x02\x03") == d  # longer than known: accepted
+    assert p.BusHealth.decode(enc[:-1]).wakes is None  # incomplete extension: ignored
+
+
+def test_can_snapshot_status_10_bytes_and_legacy():
+    raw = struct.pack("<BHBHI", 2, 256, 3, 191, 4200)
+    st = p.decode_response(M.CAN_SNAPSHOT, raw, p.CanSnapshotReq(p.SNAP_STATUS))
+    assert (st.state, st.count, st.reason, st.trigger_index, st.trigger_age_ms) == (2, 256, 3, 191, 4200)
+    assert st.encode() == raw and len(raw) == 10
+    assert st.state_name == "frozen" and st.reason_name == "checksum/counter failure burst" and st.has_trigger
+    assert st.describe() == "frozen, 256 frames, trigger: checksum/counter failure burst at frame 191, 4200 ms ago"
+    assert st.to_dict()["state"] == "frozen"
+    # op 3 (clear) answers with the same status
+    assert p.decode_response(M.CAN_SNAPSHOT, raw, p.CanSnapshotReq(p.SNAP_CLEAR)) == st
+    rolling = p.CanSnapshotState.decode(struct.pack("<BHBHI", 3, 40, 0, 0, 0))
+    assert rolling.state_name == "rolling" and not rolling.has_trigger and rolling.describe() == "rolling, 40 frames"
+    assert p.CanSnapshotState.decode(struct.pack("<BHBHI", 4, 70, 1, 5, 300)).state_name == "freezing"
+    legacy = p.CanSnapshotState.decode(b"\x02\x10\x00")  # pre-black-box firmware
+    assert (legacy.state, legacy.count, legacy.reason, legacy.trigger_index) == (2, 16, 0, 0)
+    with pytest.raises(p.ProtocolError):
+        p.CanSnapshotState.decode(b"\x02\x10")
+    assert p.CanSnapshotReq(p.SNAP_CLEAR).encode() == b"\x03"
+
+
+@pytest.mark.parametrize(
+    "rec,text",
+    [
+        (p.LogRecord(0, 1, 3, 0, 1, 0), "move start L DEPLOY (cause: door)"),
+        (p.LogRecord(0, 1, 3, 1, 2, 2), "move start R RETRACT (cause: CAN-silent rule)"),
+        (p.LogRecord(0, 1, 3, 0, 1, 4), "move start L DEPLOY (cause: boot recovery)"),
+        (p.LogRecord(0, 1, 3, 0, 1, 5), "move start L DEPLOY (cause: speed rule)"),
+        (p.LogRecord(0, 1, 3, 0, 1, 9), "move start L DEPLOY (cause: cause 9)"),
+        (p.LogRecord(0, 1, 6, 0, 1, 0x02014080), "CAN silent (last door bytes FL=80 FR=40 RL=01 RR=02)"),
+        (p.LogRecord(0, 1, 6, 0, 0, 0), "CAN back (door bytes FL=00 FR=00 RL=00 RR=00)"),
+        (p.LogRecord(0, 1, 9, 1, 0, 17), "OTA confirmed slot B seq=17"),
+        (p.LogRecord(0, 1, 10, 0, 1, 30012), "sleep (bus idle), last CAN frame 30.0 s before"),
+        (p.LogRecord(0, 1, 11, 0, 3, (220 << 16) | 4), "wake (CAN RX edge): first CAN frame 4 ms, first valid door 220 ms"),
+        (p.LogRecord(0, 1, 11, 0, 0, 0xFFFFFFFF), "wake (PA0): first CAN frame none, first valid door none"),
+        (p.LogRecord(0, 1, 11, 0, 1, (0xFFFF << 16) | 15), "wake (RTC listen heard traffic): first CAN frame 15 ms, first valid door none"),
+        (p.LogRecord(0, 1, 11, 0, 2, (900 << 16) | 30), "wake (reset/boot): first CAN frame 30 ms, first valid door 900 ms"),
+        (p.LogRecord(0, 1, 12, 2, 1, (0x04 << 8) | 1), "rule RL stale (bus alive), last valid OPEN, raw 04"),
+        (p.LogRecord(0, 1, 12, 5, 0, (0x08 << 8) | 2), "rule #5 valid again: CLOSED, raw 08"),
+        (p.LogRecord(0, 1, 13, 0, 2, 256), "CAN snapshot frozen: door rule timed out while deployed, 256 frames in ring"),
+        (p.LogRecord(0, 1, 13, 0, 4, 10), "CAN snapshot frozen: retract within 10 s of wake, 10 frames in ring"),
+        (p.LogRecord(0, 1, 42, 3, 4, 5), "type=42 side=3 a=4 b=5"),
+    ],
+)
+def test_new_event_descriptions(rec, text):
+    assert rec.describe() == text
+    assert p.LogRecord.decode(rec.encode()) == rec
+
+
+def test_new_event_names_and_details():
+    assert [p.EVENT_TYPES[t] for t in (10, 11, 12, 13)] == ["SLEEP", "WAKE", "RULE_STALE", "SNAPSHOT"]
+    assert p.LogRecord(type=42).type_name == "T42"
+    w = p.LogRecord(0, 1, 11, 0, 3, (0xFFFF << 16) | 7)
+    assert (w.wake_frame_ms, w.wake_door_ms) == (7, None)
+    assert w.details() == {"source": "CAN RX edge", "first_frame_ms": 7, "first_door_ms": None}
+    assert p.LogRecord(0, 1, 3, 1, 2, 3).details() == {"dir": "RETRACT", "cause": "reversal"}
+    assert p.LogRecord(0, 1, 6, 0, 1, 0x0201).details() == {"lost": True, "raw_door_bytes": [1, 2, 0, 0]}
+    assert p.LogRecord(0, 1, 10, 0, 1, 500).details() == {"reason": "bus idle", "ms_since_last_frame": 500}
+    assert p.LogRecord(0, 1, 12, 1, 1, 0x1001).details() == {"rule": 1, "stale": True, "door": "OPEN", "raw": 0x10}
+    assert p.LogRecord(0, 1, 13, 0, 1, 64).details() == {"reason": "move by CAN-silent rule", "frames": 64}
+    assert p.LogRecord(0, 1, 1, 0, 1, 0).details() == {}
+
+
+def test_config_silent_open_retract_and_options():
+    c = p.Config.defaults()
+    assert c.silent_open_retract_s == 1800 and c.options == 0
+    for v, ok in ((0, True), (300, True), (7200, True), (299, False), (60, False), (7201, False)):
+        c.silent_open_retract_s = v
+        assert (c.validate() == []) is ok, v
+    c.silent_open_retract_s = 1800
+    c.set("options", p.OPT_SLEEP_DISABLED | p.OPT_BENCH_SLEEP)
+    assert c.validate() == [] and c.to_bytes()[p.CFG_OPTIONS_OFFSET] == 3
+    assert any("bench" in w for w in c.warnings())
+    c.set("options", 4)
+    assert "options" in " ".join(c.validate())
+
+
+def test_config_full_range_list():
+    """Every CFG_COMMIT range of section 7 is checked (the device answers reason 2 for any of them)."""
+    bad = {
+        "dwell_ms": 10001, "max_run_ms": 499, "oc_counts": 2301, "oc_hold_ms": 4, "oc_blank_ms": 801,
+        "dead_ms": 199, "weld_counts": 99, "min_supply_dv": 151, "silent_ms": 499, "max_deploys_per_min": 0,
+        "n_rules": 13, "retract_delay_ms": 10001, "mode": 4, "bitrate_idx": 3,
+    }
+    for k, v in bad.items():
+        c = p.Config.defaults()
+        setattr(c, k, v)
+        assert any(e.startswith(k) for e in c.validate()), k
+    for path, v in (("id", 0x800), ("byte", 8), ("side", 3), ("csum", 2), ("ctr_byte", 8), ("debounce", 51),
+                    ("enabled", 2), ("timeout_ms", 49), ("timeout_ms", 10001)):
+        c = p.Config.defaults()
+        setattr(c.rules[3], path, v)
+        assert any(e.startswith(f"rules[3].{path}") for e in c.validate()), path
+        c.n_rules = 3  # unused slots are not checked
+        assert c.validate() == [], path
+    for path, v in (("id", 0x800), ("len", 3), ("byte", 7), ("enabled", 2), ("big_endian", 2)):
+        c = p.Config.defaults()
+        setattr(c.speed, path, v)
+        assert c.validate(), path

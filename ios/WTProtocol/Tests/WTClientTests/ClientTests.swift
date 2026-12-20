@@ -243,3 +243,26 @@ final class Counter: @unchecked Sendable {
     func set(_ x: Int) { lock.lock(); if v < 0 { v = x }; lock.unlock() }
     var value: Int { lock.lock(); defer { lock.unlock() }; return v }
 }
+
+@Suite struct BlackBoxDemoTests {
+    @Test func diagnosticsAgainstDemoDevice() async throws {
+        let (client, _) = makeClient()
+        try await client.connect()
+        let h = try await client.busHealth()
+        #expect(h.diagnostics?.wakes == 2 && h.diagnostics?.staleEpisodes.count == h.rules.count)
+        let log = try await client.readLog(since: 0)
+        #expect(log.contains { $0.wakeSource == .canRxEdge && $0.wakeFirstDoorMs == 412 })
+        #expect(log.contains { $0.type == .snapshot } && log.contains { $0.type == .ruleStale })
+        let st = try await client.snapshotStatus()
+        #expect(st.isFrozen && st.reason == .ruleTimeoutDeployed && st.triggerIndex == 64 && st.hasTriggerInfo)
+        let frames = try await client.readSnapshot(count: Int(st.count))
+        #expect(frames.count == Int(st.count))
+        let cleared = try await client.clearSnapshot()
+        #expect(cleared.state == .rolling && cleared.count == 0 && cleared.rawReason == 0)
+        let armed = try await client.armSnapshot()
+        #expect(armed.state == .done && armed.reason == .manual)
+        try await client.move(.left, .deploy)
+        let after = try await client.readLog(since: UInt32(log.count))
+        #expect(after.contains { $0.moveCause == .command })
+    }
+}

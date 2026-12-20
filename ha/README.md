@@ -18,12 +18,14 @@ FFE0 service. Enter the device key printed by `tools/provision.py`: 32 hex chara
 | Platform | Entities |
 |---|---|
 | binary_sensor | 4 doors (open = on; *unknown* while the CAN signal is invalid), left/right board deployed, CAN bus (diagnostic), firmware unconfirmed (diagnostic) |
-| sensor | left/right board state (unknown, deploying, deployed, retracting, retracted, fault), fault, supply voltage, temperature, lifetime runs, CAN frame rate (disabled by default) |
+| sensor | left/right board state (unknown, deploying, deployed, retracting, retracted, fault), fault, supply voltage, temperature, lifetime runs, CAN frame rate (disabled by default); diagnostic: last wake door latency (ms from the last wake to the first valid door reading; attributes: wake source, ms to the first CAN frame), CAN silent episodes (attributes: longest silence, stale episodes per rule), wakes from sleep, ADC restarts (disabled by default) |
 | button | deploy / retract left, right, both; stop |
 | select | mode: auto, manual, observe, disabled (persisted on the device) |
 | update | installed firmware; progress while an update runs |
 
-Diagnostics (key redacted) include the last STATUS, FW_INFO, HELLO and link counters.
+Diagnostics (key redacted) include the last STATUS, FW_INFO, HELLO, BUS_HEALTH, the CAN black-box state
+(read when the diagnostics are downloaded), the newest 32 event-log records (decoded) and link counters.
+Each poll reads STATUS and BUS_HEALTH, and LOG_READ only when STATUS shows new records.
 
 ## Connection behaviour
 

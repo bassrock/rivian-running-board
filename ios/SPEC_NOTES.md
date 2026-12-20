@@ -36,13 +36,15 @@ Where the spec leaves the client a choice, the iOS app does the following. Where
 10. **Single `.bin` import (§9).** Accepted when its descriptor is valid; the update fails with a clear message
     if it was built for the other slot than DFU_INFO's `target_slot`. A release `.zip` is checked against its
     manifest (hw_id 3445, sizes, SHA-256, descriptor version = manifest version, descriptor slot = A/B entry).
-11. **Config validation (§7).** Blocking errors: the limits the spec states (`max_run_ms` ≤ 3500,
-    `silent_open_retract_s` 60–1800, `max_deploys_per_min` ≤ 24, `n_rules` ≤ 12, `bitrate_idx` ≤ 2, speed `len`
-    1|2, `options` bits other than bit 0) plus structural rule checks (11-bit ids, byte indices ≤ 7, open/closed
-    values inside the mask and different, side ≤ 2, csum ≤ 1, speed field inside the 8 data bytes).
-    Advisory warnings (shown, not enforced; same table as wtctl): dwell ≤ 10 s, oc_counts 1–2300,
-    oc_blank ≤ 800 ms, dead_ms ≥ 200, max_run ≥ 100 ms, max_deploys ≥ 1, plus rule sanity. The device stays
-    authoritative (CFG_COMMIT reason 2). Unused rule slots are written as zeros.
+11. **Config validation (§7).** Blocking errors: the full CFG_COMMIT range list of §7 (`mode` ≤ 3, `bitrate_idx`
+    ≤ 2, `dwell_ms` ≤ 10000, `max_run_ms` 500–3500, `oc_counts` ≤ 2300, `oc_hold_ms` 5–80, `oc_blank_ms` ≤ 800,
+    `dead_ms` 200–2000, `weld_counts` 100–4095, `min_supply_dv` 90–150, `silent_ms` 500–10000,
+    `silent_open_retract_s` 0 (never) or 300–7200, `max_deploys_per_min` 1–24, `n_rules` ≤ 12,
+    `retract_delay_ms` ≤ 10000, per rule `debounce` ≤ 50 and `timeout_ms` 50–10000, `options` bits 0–1 only)
+    plus structural rule checks (11-bit ids, byte indices ≤ 7, open/closed values inside the mask and
+    different, side ≤ 2, csum ≤ 1, speed field inside the 8 data bytes). Advisory warnings (shown, not
+    enforced): oc_counts ≥ 1 and rule/speed-rule sanity. The device stays authoritative (CFG_COMMIT reason 2).
+    Unused rule slots are written as zeros. Options: bit0 "Disable sleep", bit1 "Sleep without 12 V" (bench).
 12. **Config staging across resyncs (§6).** Staging is reset at every AUTH. If a resync happens between the
     CFG_SETs and CFG_COMMIT (detected by a session generation counter), the whole write is repeated once.
 13. **Keepalive (§3).** While connected the client sends STATUS (app) or FW_INFO (bootloader) when 15 s passed
@@ -51,6 +53,10 @@ Where the spec leaves the client a choice, the iOS app does the following. Where
 14. **CAN watch.** CAN_SUBSCRIBE uses change mask 0xFF×8 and `min_interval_ms` = 100 for every watched id
     (max 8, the spec limit).
 15. **CAN_SNAPSHOT (§6).** Op 0/1 and op 2 responses share a type; they are decoded by the op of the request.
+    The op 0/1/3 status is decoded as 10 bytes; a 3-byte answer (firmware before the black box) is accepted with
+    reason/trigger fields 0 (`hasTriggerInfo` false). The app reads frames when the state is frozen (2) or
+    rolling (3, the live black box), marks frame `trigger_index` only for a frozen capture, and shows the
+    trigger age for state 2 (and state 1 once a manual trigger has fired, where the device reports it).
 16. **FW_INFO `boot_ver`.** Assumed to use the `fw_version` encoding (maj<<16 | min<<8 | patch).
 17. **Pairing (§10).** The QR scanner and the key field accept `wt1:<serial>:<key hex>` and a bare 32-hex key
     (the serial then comes from the selected BLE advertisement). `devices.json` can be imported; unknown fields
@@ -59,3 +65,6 @@ Where the spec leaves the client a choice, the iOS app does the following. Where
     because it is not confirmed whether the module puts FFE0 in its advertisement. The peripheral UUID is
     remembered per serial after the first connection; if iOS forgets it, the app scans for the name again.
 19. **Status `fault` banner.** Shown when `fault_l/r` ≠ 0, a motor state is FAULT, or `safe_mode` is set.
+20. **Black-box records (§6).** BUS_HEALTH's diagnostics extension is optional: it is decoded only when all of
+    `16 + n_rules` bytes follow the rules (a partial tail is ignored), otherwise `diagnostics` is nil. WAKE
+    latencies of 0xFFFF are shown as "none". RULE_STALE rule indices 0–3 are labelled FL/FR/RL/RR.

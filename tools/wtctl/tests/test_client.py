@@ -75,8 +75,9 @@ async def test_log_iter_and_events(client, device):
         await client.deploy(p.SIDE_LEFT)
     await asyncio.sleep(0.01)
     recs = [r async for r in client.log_iter()]
-    assert recs[0].type == 1  # BOOT
-    assert len(recs) == 1 + 10
+    assert recs[0].type == 1 and recs[1].type == 11  # BOOT, WAKE (reset/boot)
+    assert len(recs) == 2 + 10
+    assert recs[2].type == 3 and recs[2].b == 1 and "cause: command" in recs[2].describe()
     assert [r.seq for r in recs] == sorted(r.seq for r in recs)
     assert len(events) == 10 and events[-1].type == 4
 
@@ -86,10 +87,26 @@ async def test_bus_health_census_snapshot(client):
     assert h.fps == 2600 and len(h.rules) == 4
     ents = await client.can_census()
     assert len(ents) == 17 and len({e.id for e in ents}) == 17
+    assert h.has_extension and h.wakes == 1 and h.stale_episodes == [0, 0, 0, 0]
+    st = await client.can_snapshot_status()
+    assert st.state_name == "rolling" and not st.has_trigger
     st = await client.can_snapshot_arm(0x245, 10)
-    assert st.state == 2
+    assert st.state == 2 and st.reason == 0
     recs = await client.can_snapshot_read()
     assert len(recs) == 20 and recs[3].data[0] == 3
+    st = await client.can_snapshot_clear()
+    assert st.state_name == "rolling" and st.reason == 0
+
+
+async def test_black_box_freeze(client, device):
+    device.freeze(1, trigger_index=12)
+    device.freeze(3)  # later triggers do not overwrite a frozen ring
+    st = await client.can_snapshot_status()
+    assert (st.state_name, st.reason_name, st.trigger_index) == ("frozen", "move by CAN-silent rule", 12)
+    assert st.has_trigger and st.trigger_age_ms == 1500
+    recs = [r async for r in client.log_iter()]
+    snaps = [r for r in recs if r.type == 13]
+    assert len(snaps) == 1 and snaps[0].details() == {"reason": "move by CAN-silent rule", "frames": 12}
 
 
 async def test_subscriptions_deliver_notifications(client):

@@ -9,13 +9,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from . import protocol as p
 from .client import AuthFailed, ClientError, ConnectionLost, LockedError, OtaProgress, RequestTimeout, WTClient
-from .const import CONNECT_TIMEOUT_S, IDLE_DISCONNECT_S
+from .const import CONNECT_TIMEOUT_S, IDLE_DISCONNECT_S, LOG_KEEP
 
 _LOG = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -26,6 +27,10 @@ class WTData:
     status: p.Status | None = None
     fw_info: p.FwInfo | None = None
     hello: p.HelloResp | None = None
+    bus_health: p.BusHealth | None = None
+    # the newest event-log records (read incrementally) and the newest WAKE record seen
+    events: deque[p.LogRecord] = field(default_factory=lambda: deque(maxlen=LOG_KEEP))
+    last_wake: p.LogRecord | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -54,6 +59,7 @@ class WTDevice:
         self._idle_task: asyncio.Task | None = None
         self._busy = False  # OTA: no idle disconnect
         self._fw_conn = -1
+        self._log_next: int | None = None  # seq of the next log record to read
 
     @property
     def connected(self) -> bool:
@@ -116,9 +122,24 @@ class WTDevice:
                 self.data.status = None
             else:
                 self.data.status = await c.status()
+                self.data.bus_health = await c.bus_health()
+                await self._read_log(c, self.data.status.log_head)
             return self.data
 
         return await self.run(op)
+
+    async def _read_log(self, c: WTClient, head: int) -> None:
+        """Read the records written since the last poll (at most the newest LOG_KEEP)."""
+        if self._log_next is None or head < self._log_next:  # first poll, or the log was erased
+            self._log_next = max(0, head - LOG_KEEP)
+        if head <= self._log_next:
+            return
+        async for rec in c.log_iter(max(self._log_next, head - LOG_KEEP)):
+            self.data.events.append(rec)
+            if rec.type == 11 and (self.data.last_wake is None or rec.seq > self.data.last_wake.seq):
+                self.data.last_wake = rec
+            self._log_next = rec.seq + 1
+        self._log_next = max(self._log_next, head)
 
     async def ota(self, images: dict[int, bytes], progress: Callable[[OtaProgress], None] | None = None) -> p.FwInfo:
         def report(pr: OtaProgress) -> None:

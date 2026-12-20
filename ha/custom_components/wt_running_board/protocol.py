@@ -1,4 +1,4 @@
-# Vendored from tools/wtctl/wtctl/protocol.py by tools/sync_ha_protocol.sh (repo rev e5f0cba).
+# Vendored from tools/wtctl/wtctl/protocol.py by tools/sync_ha_protocol.sh (repo rev 389f717).
 # Do not edit here: change the source and re-run the script.
 """WT open firmware BLE protocol v2: pure codec.
 
@@ -198,7 +198,27 @@ EVENT_TYPES = {
     7: "MODE",
     8: "CFG",
     9: "OTA",
+    10: "SLEEP",
+    11: "WAKE",
+    12: "RULE_STALE",
+    13: "SNAPSHOT",
 }
+
+# MOVE_START b: why the move started
+MOVE_CAUSES = {0: "door", 1: "command", 2: "CAN-silent rule", 3: "reversal", 4: "boot recovery", 5: "speed rule"}
+# SLEEP a
+SLEEP_REASONS = {1: "bus idle"}
+# WAKE a
+WAKE_SOURCES = {0: "PA0", 1: "RTC listen heard traffic", 2: "reset/boot", 3: "CAN RX edge"}
+# SNAPSHOT a, CAN_SNAPSHOT status `reason` (black box triggers; 0 = manual capture)
+SNAP_REASONS = {
+    0: "manual",
+    1: "move by CAN-silent rule",
+    2: "door rule timed out while deployed",
+    3: "checksum/counter failure burst",
+    4: "retract within 10 s of wake",
+}
+U16_NONE = 0xFFFF  # saturated "none" in WAKE latencies
 
 RESET_REASONS = {
     0: "unknown",
@@ -665,15 +685,61 @@ class LogRecord(Msg):
     def type_name(self) -> str:
         return EVENT_TYPES.get(self.type, f"T{self.type}")
 
+    # -- typed views of `b` for the record types that pack several values into it
+    @property
+    def wake_frame_ms(self) -> int | None:
+        """WAKE: ms from the wake to the first CAN frame (None = none within 65.5 s)."""
+        v = self.b & 0xFFFF
+        return None if v == U16_NONE else v
+
+    @property
+    def wake_door_ms(self) -> int | None:
+        """WAKE: ms from the wake to the first valid door reading (None = none within 65.5 s)."""
+        v = self.b >> 16
+        return None if v == U16_NONE else v
+
+    @property
+    def raw_door_bytes(self) -> list[int]:
+        """CAN_SILENT: last accepted raw door byte of rules 0..3."""
+        return [(self.b >> (8 * i)) & 0xFF for i in range(4)]
+
+    def details(self) -> dict[str, Any]:
+        """Decoded fields for the newer record types (for JSON output and UIs); {} for the others."""
+        t = self.type
+        if t == 3:
+            return {"dir": _enum_name(Direction, self.a), "cause": MOVE_CAUSES.get(self.b, self.b)}
+        if t == 6:
+            return {"lost": bool(self.a), "raw_door_bytes": self.raw_door_bytes}
+        if t == 10:
+            return {"reason": SLEEP_REASONS.get(self.a, self.a), "ms_since_last_frame": self.b}
+        if t == 11:
+            return {
+                "source": WAKE_SOURCES.get(self.a, self.a),
+                "first_frame_ms": self.wake_frame_ms,
+                "first_door_ms": self.wake_door_ms,
+            }
+        if t == 12:
+            return {
+                "rule": self.side,
+                "stale": bool(self.a),
+                "door": _enum_name(DoorState, self.b & 0xFF),
+                "raw": (self.b >> 8) & 0xFF,
+            }
+        if t == 13:
+            return {"reason": SNAP_REASONS.get(self.a, self.a), "frames": self.b}
+        return {}
+
     def describe(self) -> str:
         t = self.type
         if t == 1:
             return f"boot ({RESET_REASONS.get(self.a, self.a)}) fw={version_str(self.b)}"
         if t == 2:
-            name = DOOR_NAMES[self.side] if self.side < 4 else str(self.side)
-            return f"door {name} -> {_enum_name(DoorState, self.a)}"
+            return f"door {_rule_name(self.side)} -> {_enum_name(DoorState, self.a)}"
         if t == 3:
-            return f"move start {_side_name(self.side)} {_enum_name(Direction, self.a)}"
+            return (
+                f"move start {_side_name(self.side)} {_enum_name(Direction, self.a)}"
+                f" (cause: {MOVE_CAUSES.get(self.b, f'cause {self.b}')})"
+            )
         if t == 4:
             return (
                 f"move end {_side_name(self.side)} {_enum_name(EndReason, self.a)}"
@@ -682,13 +748,32 @@ class LogRecord(Msg):
         if t == 5:
             return f"fault {_side_name(self.side)} {_enum_name(Fault, self.a)}"
         if t == 6:
-            return "CAN silent" if self.a else "CAN back"
+            raw = " ".join(f"{n}={v:02x}" for n, v in zip(DOOR_NAMES, self.raw_door_bytes))
+            return f"CAN silent (last door bytes {raw})" if self.a else f"CAN back (door bytes {raw})"
         if t == 7:
             return f"mode {_enum_name(Mode, self.a)}"
         if t == 8:
             return f"config {CFG_REASONS.get(self.a, self.a)}"
         if t == 9:
-            return "OTA confirmed" if self.a == 0 else "OTA rollback"
+            what = "OTA confirmed" if self.a == 0 else "OTA rollback" if self.a == 1 else f"OTA a={self.a}"
+            return f"{what} slot {SLOT_NAMES.get(self.side, self.side)} seq={self.b}"
+        if t == 10:
+            return f"sleep ({SLEEP_REASONS.get(self.a, f'reason {self.a}')}), last CAN frame {_ms(self.b)} before"
+        if t == 11:
+            f, d = self.wake_frame_ms, self.wake_door_ms
+            return (
+                f"wake ({WAKE_SOURCES.get(self.a, f'source {self.a}')}):"
+                f" first CAN frame {'none' if f is None else _ms(f)},"
+                f" first valid door {'none' if d is None else _ms(d)}"
+            )
+        if t == 12:
+            door = _enum_name(DoorState, self.b & 0xFF)
+            raw = (self.b >> 8) & 0xFF
+            if self.a:
+                return f"rule {_rule_name(self.side)} stale (bus alive), last valid {door}, raw {raw:02x}"
+            return f"rule {_rule_name(self.side)} valid again: {door}, raw {raw:02x}"
+        if t == 13:
+            return f"CAN snapshot frozen: {SNAP_REASONS.get(self.a, f'reason {self.a}')}, {self.b} frames in ring"
         return f"type={t} side={self.side} a={self.a} b={self.b}"
 
 
@@ -733,8 +818,19 @@ class BusHealth(Msg):
     overruns: int = 0
     frames: int = 0
     rules: list[RuleHealth] = field(default_factory=list)
+    # diagnostics extension (2026-12-19); None when the firmware does not send it
+    wakes: int | None = None
+    sleeps: int | None = None
+    silent_episodes: int | None = None
+    longest_silent_ms: int | None = None
+    stale_episodes: list[int] | None = None  # per rule, saturating at 255
 
     _HDR: ClassVar[str] = "<BHHBBBIIB"
+    _EXT: ClassVar[str] = "<IIII"
+
+    @property
+    def has_extension(self) -> bool:
+        return self.wakes is not None
 
     def encode(self) -> bytes:
         out = struct.pack(
@@ -751,6 +847,12 @@ class BusHealth(Msg):
         )
         for r in self.rules:
             out += struct.pack("<HBHH", r.age_ms, r.val, r.csum_fail, r.ctr_fail)
+        if self.has_extension:
+            out += struct.pack(
+                self._EXT, self.wakes or 0, self.sleeps or 0, self.silent_episodes or 0, self.longest_silent_ms or 0
+            )
+            stale = list(self.stale_episodes or [])
+            out += bytes((stale + [0] * len(self.rules))[: len(self.rules)])
         return out
 
     @classmethod
@@ -763,7 +865,19 @@ class BusHealth(Msg):
         if len(payload) < hdr + 7 * n:
             raise ProtocolError("BUS_HEALTH: truncated")
         rules = [RuleHealth(*struct.unpack_from("<HBHH", payload, hdr + 7 * i)) for i in range(n)]
-        return cls(*v[:8], rules=rules)
+        h = cls(*v[:8], rules=rules)
+        x = hdr + 7 * n
+        if len(payload) >= x + 16 + n:  # extension present (longer responses are accepted)
+            h.wakes, h.sleeps, h.silent_episodes, h.longest_silent_ms = struct.unpack_from(cls._EXT, payload, x)
+            h.stale_episodes = list(payload[x + 16 : x + 16 + n])
+        return h
+
+    def to_dict(self) -> dict[str, Any]:
+        d = super().to_dict()
+        if not self.has_extension:
+            for k in ("wakes", "sleeps", "silent_episodes", "longest_silent_ms", "stale_episodes"):
+                d.pop(k)
+        return d
 
 
 @dataclass
@@ -836,7 +950,9 @@ class CanSubscribeReq(Msg):
 SNAP_ARM = 0
 SNAP_STATUS = 1
 SNAP_READ = 2
-SNAP_STATES = {0: "idle", 1: "armed", 2: "done"}
+SNAP_CLEAR = 3  # back to the rolling black box
+SNAP_STATES = {0: "idle", 1: "armed", 2: "frozen", 3: "rolling", 4: "freezing"}
+SNAP_RING = 256
 
 
 @dataclass
@@ -870,9 +986,48 @@ class CanSnapshotReq(Msg):
 
 @dataclass
 class CanSnapshotState(Msg):
-    FMT: ClassVar[str] = "BH"
+    """CAN_SNAPSHOT op 0/1/3 response (10 B; firmware before the black box sent only state and count)."""
+
+    FMT: ClassVar[str] = "BHBHI"
     state: int = 0
     count: int = 0
+    reason: int = 0  # black-box trigger, 0 = manual (SNAP_REASONS)
+    trigger_index: int = 0  # op 2 index of the first frame at/after the trigger
+    trigger_age_ms: int = 0  # time since the trigger
+
+    @classmethod
+    def decode(cls, payload: bytes) -> CanSnapshotState:
+        if len(payload) < 3:
+            raise ProtocolError("CAN_SNAPSHOT status: short")
+        if len(payload) < 10:
+            return cls(*struct.unpack_from("<BH", payload))
+        return cls(*struct.unpack_from("<" + cls.FMT, payload))
+
+    @property
+    def state_name(self) -> str:
+        return SNAP_STATES.get(self.state, str(self.state))
+
+    @property
+    def reason_name(self) -> str:
+        return SNAP_REASONS.get(self.reason, str(self.reason))
+
+    @property
+    def has_trigger(self) -> bool:
+        """trigger_index/trigger_age_ms are meaningful: frozen (2), freezing (4), or a manual capture past
+        its trigger (the device reports that as armed with a nonzero age)."""
+        return self.state in (2, 4) or (self.state == 1 and self.trigger_age_ms > 0)
+
+    def describe(self) -> str:
+        s = f"{self.state_name}, {self.count} frames"
+        if self.has_trigger:
+            s += f", trigger: {self.reason_name} at frame {self.trigger_index}, {_ms(self.trigger_age_ms)} ago"
+        return s
+
+    def to_dict(self) -> dict[str, Any]:
+        d = super().to_dict()
+        d["state"] = self.state_name
+        d["reason"] = self.reason_name
+        return d
 
 
 @dataclass
@@ -1091,7 +1246,7 @@ class Status(Msg):
     fault_r: int = 0
     end_l: int = 0
     end_r: int = 0
-    reserved13: int = 0
+    adc_restarts: int = 0  # byte 13: ADC/timer/DMA chain restarts since boot (sat 255)
     supply_dv: int = 0
     temp_c: int = 0
     reserved17: int = 0
@@ -1146,7 +1301,7 @@ class Status(Msg):
 
     @property
     def no_12v(self) -> bool:
-        """Supply < 1.0 V: board fed from the 3.3 V debug header (bench)."""
+        """Supply < 5.0 V: board fed from the 3.3 V debug header (bench); the app does not sleep."""
         return bool(self.flags & 0x80)
 
     def door(self, idx: int) -> DoorState:
@@ -1175,7 +1330,6 @@ class Status(Msg):
 
     def to_dict(self) -> dict[str, Any]:
         d = super().to_dict()
-        d.pop("reserved13")
         d.pop("reserved17")
         d.pop("reserved59")
         d["mode"] = _enum_name(Mode, self.mode)
@@ -1394,34 +1548,34 @@ assert struct.calcsize(DoorRule.FMT) == 16
 assert struct.calcsize(SpeedRule.FMT) == 16
 
 # (field, struct code, default, (min, max) or None) for the scalar header, in layout order 6..31
+# (name, struct code, default, CFG_COMMIT range or None). The ranges are the device's complete CFG_COMMIT
+# list (PROTOCOL_V2.md section 7, fw/app/core/config.c cfg_check); silent_open_retract_s also allows 0 (never).
 _CFG_SCALARS: list[tuple[str, str, int, tuple[int, int] | None]] = [
     ("mode", "B", Mode.AUTO, (0, 3)),
     ("bitrate_idx", "B", 0, (0, 2)),
-    ("dwell_ms", "H", 1000, None),
-    ("max_run_ms", "H", 2600, (0, 3500)),
-    ("oc_counts", "H", 2300, None),
-    ("oc_hold_ms", "H", 80, None),
-    ("oc_blank_ms", "H", 800, None),
-    ("dead_ms", "H", 200, None),
-    ("weld_counts", "H", 600, None),
-    ("min_supply_dv", "H", 105, None),
-    ("silent_ms", "H", 2000, None),
-    ("silent_open_retract_s", "H", 300, (60, 1800)),
-    ("max_deploys_per_min", "B", 20, (0, 24)),
+    ("dwell_ms", "H", 1000, (0, 10000)),
+    ("max_run_ms", "H", 2600, (500, 3500)),
+    ("oc_counts", "H", 2300, (0, 2300)),
+    ("oc_hold_ms", "H", 80, (5, 80)),
+    ("oc_blank_ms", "H", 800, (0, 800)),
+    ("dead_ms", "H", 200, (200, 2000)),
+    ("weld_counts", "H", 600, (100, 4095)),
+    ("min_supply_dv", "H", 105, (90, 150)),
+    ("silent_ms", "H", 2000, (500, 10000)),
+    ("silent_open_retract_s", "H", 1800, (300, 7200)),
+    ("max_deploys_per_min", "B", 20, (1, 24)),
     ("n_rules", "B", 4, (0, CFG_MAX_RULES)),
-    ("retract_delay_ms", "H", 0, None),
+    ("retract_delay_ms", "H", 0, (0, 10000)),
 ]
-# Advisory limits from ARCHITECTURE.md section 5 (not CFG_COMMIT checks): reported by Config.warnings().
+SILENT_OPEN_RETRACT_NEVER = 0  # silent_open_retract_s = 0: never retract a board left open by the CAN-silent rule
+# Advisory limits from ARCHITECTURE.md section 5 the device does not enforce: reported by Config.warnings().
 _CFG_ADVISORY: dict[str, tuple[int, int]] = {
-    "dwell_ms": (0, 10000),
     "oc_counts": (1, 2300),
-    "oc_blank_ms": (0, 800),
-    "dead_ms": (200, 65535),
-    "max_run_ms": (100, 3500),
-    "max_deploys_per_min": (1, 24),
 }
-CFG_OPTIONS_OFFSET = 240  # u8 options, bit0 = sleep disabled
-OPT_SLEEP_DISABLED = 0x01
+CFG_OPTIONS_OFFSET = 240  # u8 options
+OPT_SLEEP_DISABLED = 0x01  # bit0: never sleep
+OPT_BENCH_SLEEP = 0x02  # bit1: sleep allowed without 12 V (bench test only)
+OPT_MASK = OPT_SLEEP_DISABLED | OPT_BENCH_SLEEP
 _CFG_HDR_FMT = "<HHH" + "".join(c for _, c, _, _ in _CFG_SCALARS)
 assert struct.calcsize(_CFG_HDR_FMT) == 32
 
@@ -1466,7 +1620,7 @@ class Config:
     weld_counts: int = 600
     min_supply_dv: int = 105
     silent_ms: int = 2000
-    silent_open_retract_s: int = 300
+    silent_open_retract_s: int = 1800
     max_deploys_per_min: int = 20
     n_rules: int = 4
     retract_delay_ms: int = 0
@@ -1517,19 +1671,42 @@ class Config:
         errs = []
         for name, _, _, rng in _CFG_SCALARS:
             v = getattr(self, name)
+            if name == "silent_open_retract_s" and v == SILENT_OPEN_RETRACT_NEVER:
+                continue
             if rng and not rng[0] <= v <= rng[1]:
-                errs.append(f"{name}={v} out of range {rng[0]}..{rng[1]}")
+                extra = " or 0 (never)" if name == "silent_open_retract_s" else ""
+                errs.append(f"{name}={v} out of range {rng[0]}..{rng[1]}{extra}")
         if len(self.rules) > CFG_MAX_RULES:
             errs.append("more than 12 rules")
         for i, r in enumerate(self.rules[: self.n_rules]):
+            p = f"rules[{i}]"
+            if r.id > 0x7FF:
+                errs.append(f"{p}.id={r.id:#x} is not an 11-bit id")
+            if r.byte > 7:
+                errs.append(f"{p}.byte={r.byte} > 7")
             if r.side > 2:
-                errs.append(f"rules[{i}].side={r.side} (0 L, 1 R, 2 none)")
+                errs.append(f"{p}.side={r.side} (0 L, 1 R, 2 none)")
             if r.csum > 1:
-                errs.append(f"rules[{i}].csum={r.csum} (0 none, 1 rivian crc8)")
-        if self.speed.len not in (1, 2):
-            errs.append(f"speed.len={self.speed.len} (1|2)")
-        if self.options & ~1:
-            errs.append(f"options=0x{self.options:02x}: only bit0 is defined")
+                errs.append(f"{p}.csum={r.csum} (0 none, 1 rivian crc8)")
+            if r.ctr_byte > 7:
+                errs.append(f"{p}.ctr_byte={r.ctr_byte} > 7")
+            if r.debounce > 50:
+                errs.append(f"{p}.debounce={r.debounce} > 50")
+            if r.enabled > 1:
+                errs.append(f"{p}.enabled={r.enabled} (0|1)")
+            if not 50 <= r.timeout_ms <= 10000:
+                errs.append(f"{p}.timeout_ms={r.timeout_ms} out of range 50..10000")
+        sp = self.speed
+        if sp.id > 0x7FF:
+            errs.append(f"speed.id={sp.id:#x} is not an 11-bit id")
+        if sp.len not in (1, 2):
+            errs.append(f"speed.len={sp.len} (1|2)")
+        if sp.byte + sp.len > 8:
+            errs.append(f"speed.byte+len={sp.byte + sp.len} > 8")
+        if sp.big_endian > 1 or sp.enabled > 1:
+            errs.append("speed.big_endian/enabled must be 0|1")
+        if self.options & ~OPT_MASK:
+            errs.append(f"options=0x{self.options:02x}: only bit0 (sleep disabled) and bit1 (bench sleep) are defined")
         return errs
 
     def warnings(self) -> list[str]:
@@ -1541,19 +1718,12 @@ class Config:
                 out.append(f"{name}={v} outside the recommended {lo}..{hi}")
         for i, r in enumerate(self.rules[: self.n_rules]):
             p = f"rules[{i}]"
-            if r.id > 0x7FF:
-                out.append(f"{p}.id={r.id:#x} is not an 11-bit id")
-            if r.byte > 7 or r.ctr_byte > 7:
-                out.append(f"{p}: byte index > 7")
             if r.enabled and r.mask == 0:
                 out.append(f"{p}: enabled with mask 0")
             if (r.v_open & ~r.mask) or (r.v_closed & ~r.mask):
                 out.append(f"{p}: open/closed values outside mask")
-        s = self.speed
-        if s.byte + s.len > 8:
-            out.append("speed.byte+len > 8")
-        if s.id > 0x7FF:
-            out.append("speed.id is not an 11-bit id")
+        if self.options & OPT_BENCH_SLEEP:
+            out.append("options bit1 (sleep without 12 V) is for bench tests only")
         return out
 
     @property
@@ -1808,6 +1978,15 @@ def _enum_name(enum: type[IntEnum], v: int) -> str:
         return enum(v).name
     except ValueError:
         return str(v)
+
+
+def _rule_name(idx: int) -> str:
+    """Config rule index: rules 0..3 are FL, FR, RL, RR by default."""
+    return DOOR_NAMES[idx] if idx < len(DOOR_NAMES) else f"#{idx}"
+
+
+def _ms(v: int) -> str:
+    return f"{v} ms" if v < 10_000 else f"{v / 1000:.1f} s"
 
 
 def _side_name(side: int) -> str:
