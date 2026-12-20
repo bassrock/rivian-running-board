@@ -16,6 +16,7 @@
 		41CEE4D253FE635A930883A9 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 908D5F5EDEE763CD8C606E12 /* HomeView.swift */; };
 		49120C95051AA3A3229EEF3F /* TCPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18B46A8759B3DB89E26E0E72 /* TCPTransport.swift */; };
 		5100FA611939D5C57109EA0C /* DeviceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6696B9636BABEDE062FA5408 /* DeviceView.swift */; };
+		5262E8EEB624E30B292CA046 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 442C2109432C0C1B5E683C72 /* Assets.xcassets */; };
 		55266B6F1BF4E4F58D41D4F6 /* DiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54803854191089E8FA37A208 /* DiagnosticsView.swift */; };
 		572FBD59A0887A069D8142CB /* BLE.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABE5CC18F147C9BD2021ADE7 /* BLE.swift */; };
 		6F4332CE4F1478143F70D621 /* DeviceSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA3AEE7F39DE336F33F731BC /* DeviceSession.swift */; };
@@ -32,6 +33,7 @@
 		2E5A33B4E13FAEB65CD1EEF3 /* DeviceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceStore.swift; sourceTree = "<group>"; };
 		34BA989B59C8DAEBD83B8BD4 /* RunningBoards.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = RunningBoards.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		3ED842404A1A291F0603EEE1 /* DeviceListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceListView.swift; sourceTree = "<group>"; };
+		442C2109432C0C1B5E683C72 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		54803854191089E8FA37A208 /* DiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticsView.swift; sourceTree = "<group>"; };
 		6696B9636BABEDE062FA5408 /* DeviceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceView.swift; sourceTree = "<group>"; };
 		856B0616C7E1B0BB50FE2499 /* RunningBoardsApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunningBoardsApp.swift; sourceTree = "<group>"; };
@@ -131,6 +133,7 @@
 		D9B7C5CBD6D78381F4128000 /* RunningBoards */ = {
 			isa = PBXGroup;
 			children = (
+				442C2109432C0C1B5E683C72 /* Assets.xcassets */,
 				9AE8442958472B6F10DE9D8E /* Info.plist */,
 				D0BBC9479C557784A12E85EB /* App */,
 				21C3CD37629A7EFF23DCA90F /* Model */,
@@ -148,6 +151,7 @@
 			buildConfigurationList = 4C5F20C7C9862F1B96BB0AA4 /* Build configuration list for PBXNativeTarget "RunningBoards" */;
 			buildPhases = (
 				219A420620B2AAC00D8F6102 /* Sources */,
+				582A60A8C0CE9787AD623DD4 /* Resources */,
 				E2B35A2CE996E1CAFBC21BA3 /* Frameworks */,
 			);
 			buildRules = (
@@ -173,6 +177,7 @@
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					C7DC2CA3EF207660E6286802 = {
+						DevelopmentTeam = TEAMID0000;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -198,6 +203,17 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		582A60A8C0CE9787AD623DD4 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5262E8EEB624E30B292CA046 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		219A420620B2AAC00D8F6102 /* Sources */ = {
@@ -289,6 +305,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = TEAMID0000;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = RunningBoards/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -374,6 +391,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = TEAMID0000;
 				ENABLE_PREVIEWS = YES;
 				INFOPLIST_FILE = RunningBoards/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
