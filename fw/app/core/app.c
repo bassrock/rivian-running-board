@@ -14,7 +14,9 @@ struct app app;
 /* ------------------------------------------------------------------ helpers */
 
 static int relays_on(void) { return app.motor.s[0].coil != COIL_OFF || app.motor.s[1].coil != COIL_OFF; }
-static int no_12v(void) { return app.supply_dv < 10; }
+/* Below 5.0 V the 12 V regulator cannot be what powers the MCU: the board is fed from the 3.3 V debug header
+ * (the bench unit reads about 3.3 V here, back-fed through the regulator). PROTOCOL_V2 section 7. */
+static int no_12v(void) { return app.supply_dv < 50; }
 
 /* Flash guard (PROTOCOL_V2 section 7 supply rule): no relay on, PVD clear, supply >= 9.0 V or no 12 V at all. */
 int app_flash_ok(void)

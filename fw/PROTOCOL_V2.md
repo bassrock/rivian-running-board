@@ -130,7 +130,7 @@ run to the end of the payload).
  4 u8  mode                 (0 auto,1 manual,2 observe,3 disabled)
  5 u8  flags                bit0 can_alive, bit1 inhibit (PB0 low), bit2 PB14, bit3 safe_mode,
                             bit4 image_unconfirmed, bit5 speed_valid, bit6 session_auth,
-                            bit7 no_12v (supply < 1.0 V: board fed from the 3.3 V debug header, see section 7;
+                            bit7 no_12v (supply < 5.0 V: board fed from the 3.3 V debug header, see section 7;
                             the app does not sleep while it is set)
  6 u8  doors                FL<<6 | FR<<4 | RL<<2 | RR (2-bit: 0 invalid, 1 open, 2 closed) = config rules 0..3
  7 u8  state_l              motor state: 0 UNKNOWN,1 DEPLOYING,2 DEPLOYED,3 RETRACTING,4 RETRACTED,5 FAULT
@@ -255,9 +255,10 @@ reserved[6]`. `wdt_resets` counts consecutive watchdog resets (the app clears it
 at 3 the app runs in safe mode (compiled default config, mode observe); at 5–7 the bootloader boots the next
 bootable slot instead of the best one; at 8 it stays in DFU mode (its idle timeout clears the count and boots).
 
-Supply rule for flash writes and motor starts: refused while a relay is on or the supply (PA2) reads 1.0–9.0 V
-(flash) / 1.0 V–`min_supply_dv` (motor), or the PVD flag is set. A reading below 1.0 V means the 12 V input is
-absent and the MCU is fed from the 3.3 V debug header (bench); it is reported as STATUS flag `no_12v` and does
+Supply rule for flash writes and motor starts: refused while a relay is on or the supply (PA2) reads 5.0–9.0 V
+(flash) / 5.0 V–`min_supply_dv` (motor), or the PVD flag is set. A reading below 5.0 V means the 12 V input is
+absent and the MCU is fed from the 3.3 V debug header (bench; the regulator cannot run the MCU from less, and the
+bench unit reads about 3.3 V there, back-fed through the regulator); it is reported as STATUS flag `no_12v` and does
 not block (stock has no supply check for moves at all).
 
 ## 8. Bootloader DFU messages (mode 1)
@@ -332,3 +333,4 @@ encodes `wt1:<serial>:<key hex>`. A serial is 1–16 printable ASCII characters 
   bank invalidated by zeroing magics before its erase, the full bank is the old one); the complete CFG_COMMIT
   range list (clients that check fewer ranges get reason 2 from the device for the rest); bootloader info block
   at 0x08000200 as the source of FW_INFO `boot_ver`; no sleep while `no_12v`; serial character set.
+- 2026-12-19 bench: the `no_12v` threshold is 5.0 V, not 1.0 V (the bench unit on 3.3 V reads 3.3 V on PA2).
