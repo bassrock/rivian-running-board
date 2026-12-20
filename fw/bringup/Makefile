@@ -15,5 +15,9 @@ build/bringup.bin: build/bringup.elf
 build/bringup.elf: main.c bringup.ld
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(LDFLAGS) main.c $(LDLIBS) -o $@
+build/bringup-bench-ack.bin: main.c bringup.ld
+	@mkdir -p build
+	$(CC) $(CFLAGS) -DBENCH_ACK $(LDFLAGS) main.c $(LDLIBS) -o build/bringup-bench-ack.elf
+	$(OBJCOPY) -O binary build/bringup-bench-ack.elf $@
 clean:
 	rm -rf build

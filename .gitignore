@@ -21,3 +21,6 @@ __pycache__/
 re/firmware/found/**
 !re/firmware/found/**/
 !re/firmware/found/**/*.md
+fw/app/test/replay
+fw/app/test/test_motor
+*.dSYM/

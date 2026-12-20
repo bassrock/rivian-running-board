@@ -111,16 +111,23 @@ static void uart_setup(void)
 
 static void can_setup(void)
 {
+#ifdef BENCH_ACK
+	/* BENCH ONLY: CAN TX as alternate function so the board ACKs (needed with a 2-node bench bus). */
+	gpio_set_mode(GPIOA, GPIO_MODE_OUTPUT_50_MHZ, GPIO_CNF_OUTPUT_ALTFN_PUSHPULL, GPIO12);
+#else
 	/* PA12 (CAN TX) stays a GPIO driven high = recessive; never the alternate function. */
 	gpio_set(GPIOA, GPIO12);
 	gpio_set_mode(GPIOA, GPIO_MODE_OUTPUT_2_MHZ, GPIO_CNF_OUTPUT_PUSHPULL, GPIO12);
+#endif
 	gpio_set_mode(GPIOA, GPIO_MODE_INPUT, GPIO_CNF_INPUT_FLOAT, GPIO11); /* CAN RX */
 	rcc_periph_clock_enable(RCC_CAN1);
 	can_reset(CAN1);
 	/* 24 MHz / 6 = 4 MHz, 1+4+3 = 8 tq -> 500 kbit/s. Silent mode: no ACK, no TX. */
 	can_init(CAN1, false, true, false, true, false, false,
 		 CAN_BTR_SJW_1TQ, CAN_BTR_TS1_4TQ, CAN_BTR_TS2_3TQ, 6, false, false);
+#ifndef BENCH_ACK
 	CAN_BTR(CAN1) |= CAN_BTR_SILM;
+#endif
 	can_filter_id_mask_32bit_init(0, 0, 0, 0, true); /* accept all */
 }
 
