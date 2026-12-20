@@ -75,6 +75,7 @@ Back to stock at any time: `restore.sh stock.bin` over SWD.
 | [docs/USAGE.md](docs/USAGE.md) | `wtctl`, iOS app, Home Assistant, modes, settings, reading the black box |
 | [docs/VEHICLE_NOTES.md](docs/VEHICLE_NOTES.md) | what we know about the Rivian Gen 1 CAN signals, sleep and wake timing |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | toolchain, build, tests, simulator, releases, conventions |
+| [docs/TESTFLIGHT.md](docs/TESTFLIGHT.md) | weekly automatic TestFlight builds of the iOS app (GitHub Actions) |
 | [fw/INSTALL.md](fw/INSTALL.md) | short in-vehicle install checklist |
 | [fw/PROTOCOL_V2.md](fw/PROTOCOL_V2.md) | the BLE protocol, flash layout and config format (normative) |
 | [fw/ARCHITECTURE.md](fw/ARCHITECTURE.md) | design decisions: flash map, OTA, motor safety, CAN, sleep |
