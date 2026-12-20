@@ -19,7 +19,7 @@ uint32_t hw_entropy(void);               /* timer + ADC noise */
 void hw_feed_wdt(void);
 void hw_tick_stalled(void);              /* the 1 kHz tick did not run for 50 ms: restart the ADC chain */
 extern uint8_t adc_restarts;             /* times the ADC/timer/DMA chain had to be restarted */
-/* Enter STOP until a wake source (PA0, CAN RX edge); the platform feeds the watchdog from RTC alarms.
- * Returns after wake with clocks and peripherals restored. */
+/* Sleep: outputs to the sleep state, then app_sleep_run() with the platform's STOP/listen primitives; the
+ * watchdog is fed at every wake. Returns with clocks, tick, CAN and the ADC restored, after app_woke(). */
 void hw_sleep(void);
 struct handoff *hw_handoff(void);         /* no-init RAM block shared with the bootloader */

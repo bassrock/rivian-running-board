@@ -42,7 +42,13 @@ void hw_can_config(uint8_t br, const uint16_t *ids, int n)
 void hw_can_errors(uint8_t *rec, uint8_t *tec, uint8_t *lec) { *rec = hwh.rec; *tec = hwh.tec; *lec = hwh.lec; }
 uint32_t hw_entropy(void) { return (uint32_t)rand(); }
 void hw_feed_wdt(void) { hwh.feeds++; }
-void hw_sleep(void) { hwh.sleep_req = 1; }
+void hw_sleep(void)
+{
+	if (!hwh.sleep_ops) { hwh.sleep_req = 1; return; }
+	hwh.sleeps_run++;
+	uint8_t src = app_sleep_run(hwh.sleep_ops);
+	app_woke(hwh.sleep_ops->ms(), src);
+}
 uint8_t adc_restarts;
 void hw_tick_stalled(void) { adc_restarts++; }
 struct handoff *hw_handoff(void) { return &hwh.handoff; }

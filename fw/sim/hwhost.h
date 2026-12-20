@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "../common/layout.h"
+#include "../app/core/app.h"
 
 struct hwhost {
 	uint16_t relays;              /* current RLY_* mask */
@@ -19,6 +20,8 @@ struct hwhost {
 	uint32_t feeds;
 	struct handoff handoff;
 	void (*send)(const uint8_t *p, size_t n);
+	const struct sleep_ops *sleep_ops;   /* set: hw_sleep() runs app_sleep_run() with these (tests) */
+	uint32_t sleeps_run;
 };
 extern struct hwhost hwh;
 void hwh_reset(void);

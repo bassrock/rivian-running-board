@@ -1,5 +1,6 @@
 #include "doors.h"
 #include "crc8.h"
+#include "tm.h"
 #include <string.h>
 
 void doors_default(struct doors *d)
@@ -31,14 +32,15 @@ static bool csum_ok(uint8_t prof, uint16_t id, const uint8_t *data, uint8_t len)
 	return false;
 }
 
-void doors_feed(struct doors *d, uint32_t now, uint16_t id, const uint8_t *data, uint8_t len)
+int doors_feed(struct doors *d, uint32_t now, uint16_t id, const uint8_t *data, uint8_t len)
 {
+	int acc = 0;
 	for (int i = 0; i < d->n; i++) {
 		const struct door_rule *r = &d->rule[i];
 		struct door_state *s = &d->st[i];
 		if (!r->enabled || r->id != id || r->byte >= len) continue;
 		s->frames++;
-		if (s->seen && now - s->last_ms > r->timeout_ms) {   /* after a gap: start over */
+		if (s->seen && ms_since(now, s->last_ms) > r->timeout_ms) {   /* after a gap: start over */
 			s->val = DOOR_INVALID; s->cand = DOOR_INVALID; s->cand_n = 0; s->have_ctr = 0;
 		}
 		if (!csum_ok(r->csum, id, data, len)) { s->csum_fail++; continue; }
@@ -55,14 +57,16 @@ void doors_feed(struct doors *d, uint32_t now, uint16_t id, const uint8_t *data,
 		if (s->cand_n >= (r->debounce ? r->debounce : 1)) s->val = s->cand;
 		s->last_ms = now;
 		s->seen = 1;
+		acc++;
 	}
+	return acc;
 }
 
 uint8_t doors_rule_val(const struct doors *d, uint32_t now, int i)
 {
 	const struct door_state *s = &d->st[i];
 	if (!d->rule[i].enabled || !s->seen) return DOOR_INVALID;
-	if (now - s->last_ms > d->rule[i].timeout_ms) return DOOR_INVALID;
+	if (ms_since(now, s->last_ms) > d->rule[i].timeout_ms) return DOOR_INVALID;
 	return s->val;
 }
 

@@ -24,7 +24,7 @@ Code sizes and crypto timings are estimates.
 | Doors | 0x245 byte 2 = four 2-bit fields (FL, FR, RL, RR), 1 = open, 2 = closed, 0/3 = invalid. Left doors drive the left board, right doors the right |
 | Motor | Four relay coils PA4–PA7, one coil per direction per side. Stock timings as defaults: 1 s minimum dwell, 2.6 s maximum run, 2300-count over-current after 0.8 s blanking |
 | Motor safety | Hard limits compiled in (config can only tighten), over-current cut in the ADC ISR, IWDG as backstop, PB0 low = disabled |
-| CAN silent | Doors last closed: fail stowed (retract once). A door last seen open: stay out until valid frames show it closed (fallback 30 min, configurable, or never). Sleep after 30 s of silence, like stock; wake on CAN activity |
+| CAN silent | Doors last closed: fail stowed (retract once). A door last seen open: stay out until valid frames show it closed (fallback 30 min, configurable, or never). Sleep after 30 s without a door frame; wake on a door frame (edge wake while the bus is quiet, 1 s RTC polls while it is busy) |
 | Not in v1 | Light bars (USART3 RS-485, PB8/PB9 power), hall sensors (PB6/PB7), BLE while asleep |
 
 The stock app cannot run under this layout (67.8 KB, linked at 0x08005000 [C]). Going back to stock is a
@@ -282,23 +282,39 @@ Interlocks:
 feeds it only from the main loop, and only if the 1 kHz motor tick, the ADC and the protocol task have all
 checked in since the last feed. Never from an ISR. A hang therefore ends every move within 1 s.
 
-**Sleep, as stock does it** [C]:
-- Enter after **30 s without a CAN frame**, with no authenticated session, no relay on, no door request, no
-  pending CAN-silent retract and a confirmed image.
+**Sleep** (stock [C], changed after the 2026-12-19 field log):
+- Enter after **30 s without a door frame that a rule accepted** (stock: without any CAN frame), with no
+  authenticated session, no relay on, no door request, no pending CAN-silent retract and a confirmed image.
+  Field finding: while the truck sleeps one node can repeat an unacknowledged frame for ever (0x634 every
+  ~0.3 ms, nothing else); "no frame" never happens then, and "any edge wakes" thrashed (thousands of
+  SLEEP/WAKE pairs, then a shifted ADC scan and false weld faults).
 - On entry: relays, PB15 and light power off, door LEDs off (PB4 = PB5 = 1), BLE module off (PB13 = 1, PA9
   to input pull-down), IWDG re-timed to about 12.8 s [A: the GD32 accepts a prescaler change while running],
   then STOP mode.
 - Wake (stock): PA0 rising edge (EXTI0), or the RTC alarm on LSI about every 8 s, which feeds the IWDG.
+- **Sleep loop (1.0.4, `app_sleep_run`)**: a 20 ms edge probe before the first STOP, then STOP. A line (PA11
+  CAN RX, PA0, which follows the bus on this board) is armed as a wake source only if it saw no edges in the
+  last probe/listen. Bus quiet: edge wake + RTC every 8 s. Bus busy without door frames: no edge wakes, RTC
+  every 1 s. Every wake listens for door frames (150 ms after an RTC wake, 300 ms after an edge wake); a door
+  frame a rule accepts ends the sleep, anything else goes back to STOP without a log record (`listens`
+  counter) and updates the quiet/busy decision. Worst case from the first door frame to awake: about 1.2 s.
+  SLEEP and WAKE records are rate-limited to one per minute each (skipped ones counted in `side`).
 - Wake (added, after a field report of the stock unit not deploying when a door was opened after the truck
   sat): **CAN RX (PA11) falling edge on EXTI11** — the first dominant bit of any frame wakes the MCU. EXTI taps
   the pin input whatever the peripheral mode, so the pin stays configured for bxCAN. Clocks (HSE + PLL) and
   the CAN cell come back within a few ms; the cell needs 11 recessive bits to resync, so the frame that woke
   it is lost, the next one (100 ms later at 10 Hz) is received. **And on every RTC alarm a 150 ms CAN listen**
-  (EXTI11 masked meanwhile): any frame heard means stay awake. Both need the transceiver's receiver to stay
+  (EXTI11 masked meanwhile): a door frame heard means stay awake (1.0.4: see the sleep loop above). Both need the transceiver's receiver to stay
   powered while the truck sleeps (the stock 12 V-fed transceiver with S high does); verified in the truck,
   not on the 3.3 V bench, where the transceiver does not work.
-- On a wake: clocks, ADC and CAN back up, BLE on, IWDG back to 1 s, 30 s idle timer; the WAKE record logs
-  the source and the latency to the first frame and to the first valid door reading.
+- On a wake: clocks back (SYSCLK checked to be the PLL again, retried; CAN bit timing and UART redone if the
+  CPU clock changed), ms tick advanced by the RTC, CAN out of sleep; the ADC chain is reset through RCC (ADC1,
+  TIM3), DMA flags cleared and DR drained before DMA is enabled (a stale result had shifted the scan by one
+  channel). ADC data count as known good only after 64 consecutive scans with a plausible temperature slot;
+  until then over-current and weld checks are off (timer-limited moves only), the supply average is not
+  updated, and implausible data restart the chain (at most every 200 ms). A weld must persist 300 ms. BLE on,
+  IWDG back to 1 s, 30 s idle timer; the WAKE record logs the source and the latency to the first frame and to
+  the first valid door reading.
 - Consequence: no BLE while the truck sleeps. Keeping the module powered in STOP (wake on a PA10 edge) is a
   later option, decided after measuring current.
 

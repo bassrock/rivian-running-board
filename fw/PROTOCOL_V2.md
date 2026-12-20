@@ -112,7 +112,7 @@ FW_INFO `info`: `valid` = install record present and image CRC32 matches; `tries
 | 0x08 | CFG_SET | `offset:u16, bytes[1..128]`; offset+len ≤ 256. Writes a RAM staging copy, which is reset to the active config at every AUTH and after every CFG_COMMIT | `ok:u8` |
 | 0x09 | CFG_COMMIT | `action:u8` (0 validate+write staging, 1 discard staging, 2 write factory defaults). For action 0 the **client** must have staged a correct `crc32` at offset 252; the device checks magic, version, size, crc, then ranges, and never fixes the CRC | `ok:u8, reason:u8` (0 ok, 1 crc/magic/version/size, 2 range, 3 flash); always this response, never ERR, for a well-formed request |
 | 0x0B | LOG_READ | `from:u32 (a record's seq), max:u8 (≤7)` | `head:u32 (seq of the next record to be written), oldest:u32, n:u8, n × record(16)` (≤ 121 B); `from` < `oldest` starts at `oldest` |
-| 0x0C | BUS_HEALTH | – | `bitrate_idx:u8, fps:u16, last_age_ms:u16 (sat), rec:u8, tec:u8, lec:u8, overruns:u32, frames:u32, n_rules:u8, n × (age_ms:u16 sat, val:u8, csum_fail:u16 sat, ctr_fail:u16 sat)` (17 + 7n ≤ 101 B), then the diagnostics extension `wakes:u32, sleeps:u32, silent_episodes:u32, longest_silent_ms:u32, n × stale_episodes:u8 (sat)` (total 33 + 8n ≤ 129 B; clients must accept a response longer than they know) |
+| 0x0C | BUS_HEALTH | – | `bitrate_idx:u8, fps:u16, last_age_ms:u16 (sat), rec:u8, tec:u8, lec:u8, overruns:u32, frames:u32, n_rules:u8, n × (age_ms:u16 sat, val:u8, csum_fail:u16 sat, ctr_fail:u16 sat)` (17 + 7n ≤ 101 B), then the diagnostics extension `wakes:u32, sleeps:u32, silent_episodes:u32, longest_silent_ms:u32, n × stale_episodes:u8 (sat)`, then (1.0.4) `listens:u32` = sleep-loop wakes that went back to STOP without a door frame (total 37 + 8n ≤ 133 B; clients must accept a response longer than they know) |
 | 0x0D | CAN_CENSUS | `start:u8` | `total:u8, start:u8, n:u8 (≤7), n × (id:u16, count:u32, period_ms:u16, dlc:u8, data[8])` (17 B each) |
 | 0x0E | CAN_SUBSCRIBE | `n:u8 (0 = stop, ≤8), n × (id:u16, change_mask[8], min_interval_ms:u16)` (12 B each) | `ok:u8` |
 | 0x0F | CAN_SNAPSHOT | `op:u8`: 0 arm `(trigger_id:u16 (0xFFFF = now), pre:u8 (frames before trigger, ≤255))`, 1 status, 2 read `(index:u16, max:u8 ≤ 8)`, 3 clear (back to the rolling black box) | op 0/1/3: `state:u8 (0 idle, 1 armed, 2 done/frozen, 3 rolling, 4 freezing), count:u16, reason:u8, trigger_index:u16, trigger_age_ms:u32` (10 B; see "black box" below); op 2: `index:u16, n:u8, n × (t_ms:u32, id:u16, dlc:u8, data[8])` (15 B each), oldest first |
@@ -153,7 +153,9 @@ run to the end of the payload).
 13 u8  adc_restarts         times the ADC/timer/DMA chain had to be restarted since boot (sat 255; diagnostics)
 14 u16 supply_dv            (decivolts)
 16 i8  temp_c
-17 u8  reserved
+17 u8  health               bit0 adc_valid (ADC data known good: 64 consecutive scans with a plausible temperature
+                            slot), bit1 sleep_busy (the last sleep saw bus traffic without door frames, so the edge
+                            wakes were off and the RTC polled every second)
 18 u16 current_l            (ADC counts, live)
 20 u16 current_r
 22 u16 peak_l               (peak of last run)
@@ -185,11 +187,14 @@ Types (clients show unknown types raw):
 - 5 FAULT: side, a = fault.
 - 6 CAN_SILENT: a = 1 lost / 0 back, b = last accepted raw door byte of rules 0..3 (rule i in bits 8i..8i+7).
 - 7 MODE (a = mode), 8 CFG (a = reason), 9 OTA (side = slot, a = 0 confirmed, 1 rollback, b = seq).
-- 10 SLEEP: a = reason (1 = bus idle), b = ms since the last CAN frame. Written before STOP is entered.
-- 11 WAKE: a = source (0 PA0, 1 RTC listen heard traffic, 2 reset/boot, 3 CAN RX edge), b = ms from the
-  wake to the first CAN frame (bits 0..15) | ms to the first valid door reading (bits 16..31), each
-  saturating at 0xFFFF (= none). Written when the first valid door reading arrives, after 65.5 s, or before
-  the next sleep, whichever is first. RTC wakes that hear nothing are not logged.
+- 10 SLEEP: a = reason (1 = no door frame for 30 s), b = ms since the last door frame a rule accepted (or since
+  the boot/wake if none), side = sleeps not logged since the previous SLEEP record (sat 255). Written before
+  STOP is entered, at most one record per minute (rate limit; the sleeps in between only count).
+- 11 WAKE: a = source (0 PA0 edge, 1 RTC listen heard a door frame, 2 reset/boot, 3 CAN RX edge), b = ms from
+  the wake to the first CAN frame (bits 0..15) | ms to the first valid door reading (bits 16..31), each
+  saturating at 0xFFFF (= none); side = wakes not logged since the previous WAKE record (sat 255). Written when
+  the first valid door reading arrives, after 65.5 s, or before the next sleep, whichever is first; at most one
+  per minute. A wake that hears no door frame goes back to STOP without any record (BUS_HEALTH `listens`).
 - 12 RULE_STALE: side = rule index, a = 1 stale / 0 valid again, b = door value (1 open, 2 closed; for a = 1
   the last valid one) | last raw byte << 8. "Stale" = the rule has been invalid for `silent_ms` + 100 ms while
   the bus stayed alive (a whole-bus loss is a CAN_SILENT record instead); a = 0 follows only a logged a = 1.
@@ -373,3 +378,9 @@ encodes `wt1:<serial>:<key hex>`. A serial is 1–16 printable ASCII characters 
   op 3 clear, 10-byte status with reason/trigger index/age); `silent_open_retract_s` default 1800, range 0 or
   300..7200 (0 = never); options bit1 (bench sleep); handoff bytes 10-11 = last door value per side.
 - 2026-12-19 bench: STATUS byte 13 = `adc_restarts` (was reserved).
+- 2026-12-19 field (truck, 1.0.3: thousands of SLEEP/WAKE pairs while one node repeated 0x634 at ~3.5 kHz with
+  the truck asleep; ADC scan shifted after the wakes): sleep criterion is now 30 s without a door frame a rule
+  accepted (other traffic does not keep the box awake); only a door frame ends a sleep (wake source 1 now
+  means "the RTC listen heard a door frame"); SLEEP b = ms since the last door frame; SLEEP and WAKE side =
+  records skipped by the one-per-minute rate limit; STATUS byte 17 = health flags (adc_valid, sleep_busy);
+  BUS_HEALTH appends `listens:u32` (fw 1.0.4).

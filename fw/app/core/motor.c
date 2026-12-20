@@ -132,7 +132,7 @@ static void step_side(struct motor *m, struct motor_in *in, int i)
 		if (in->inhibit) stop(m, s, now, END_INHIBIT);
 		else if (cmd == CMD_STOP) stop(m, s, now, END_STOP);
 		else if (el >= c->max_run_ms) stop(m, s, now, END_TIMER);
-		else if (motor_oc_isr(m, i, in->current[i], now)) { /* stopped */ }
+		else if (!in->adc_bad && motor_oc_isr(m, i, in->current[i], now)) { /* stopped */ }
 		else if ((cmd == CMD_DEPLOY && s->coil == COIL_RETRACT) ||
 			 (autoable && door == DOOR_OPEN && s->coil == COIL_RETRACT)) {
 			stop(m, s, now, END_REVERSE); s->pending = COIL_DEPLOY; s->pending_cause = CAUSE_REVERSE;
@@ -141,8 +141,13 @@ static void step_side(struct motor *m, struct motor_in *in, int i)
 		}
 	} else if (s->st != M_FAULT) {
 		/* Weld check: current with both coils off, after the motor had time to coast. */
-		if (now - s->t_stop > 500 && in->current[i] > c->weld_counts) {
-			s->st = M_FAULT; s->fault = F_WELD; s->pending = COIL_OFF;
+		bool over = !in->adc_bad && now - s->t_stop > 500 && in->current[i] > c->weld_counts;
+		if (!over) s->weld_since = 0;
+		else if (!s->weld_since) s->weld_since = now ? now : 1;
+		if (over && now - s->weld_since >= MOTOR_WELD_HOLD_MS) {
+			s->st = M_FAULT; s->fault = F_WELD; s->pending = COIL_OFF; s->weld_since = 0;
+		} else if (over) {
+			/* a weld candidate: no new move until it clears or latches */
 		} else {
 			uint8_t want = COIL_OFF, cause = CAUSE_DOOR;
 			uint8_t dcause = first ? CAUSE_BOOT : CAUSE_DOOR;

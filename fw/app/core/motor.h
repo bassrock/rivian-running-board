@@ -41,6 +41,7 @@ struct side_ctl {
 	uint32_t t_stop;          /* last motor stop time (dead time) */
 	uint32_t t_deployed;      /* when the deploy started (for dwell) */
 	uint32_t oc_since;        /* first time over threshold, 0 = not over */
+	uint32_t weld_since;      /* first time over the weld threshold with the coils off, 0 = not over */
 	uint32_t moves[24];       /* recent deploy start times for rate limit */
 	uint8_t  mi;
 	uint8_t  last_door;       /* last valid door value seen (enum door_val), 0 = none since boot */
@@ -50,6 +51,8 @@ struct side_ctl {
 	uint16_t peak;            /* peak current of the current/last run */
 	uint32_t runs, timeouts, overcurrents;
 };
+
+#define MOTOR_WELD_HOLD_MS 300   /* a weld must show for this long; never latched from a few samples */
 
 struct motor_in {
 	uint32_t now;
@@ -61,6 +64,7 @@ struct motor_in {
 	uint8_t cmd[2];           /* enum mcmd, consumed */
 	bool no_deploy;           /* speed rule: no automatic deploy */
 	bool force_retract;       /* speed rule: retract a deployed board */
+	bool adc_bad;             /* ADC data not known good (after a start or restart): no current-based decisions */
 };
 
 struct motor {

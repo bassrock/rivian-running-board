@@ -4,6 +4,7 @@
 #include "client.h"
 #include "imgutil.h"
 #include "../app/core/app.h"
+#include "../app/core/hw.h"
 #include "../app/core/cfgstore.h"
 #include "../app/core/config.h"
 #include "../app/core/crc8.h"
@@ -525,7 +526,7 @@ static void test_app(void)
 	CHECK(cl.r_payload[5] & 1);
 	CHECK(rd16(cl.r_payload + 42) >= 15);    /* ~20 fps */
 	CHECK(req(T_BUS_HEALTH, NULL, 0));
-	CHECK_EQ(cl.r_len, 17 + 7 * 4 + 16 + 4);
+	CHECK_EQ(cl.r_len, 17 + 7 * 4 + 16 + 4 + 4);
 	CHECK_EQ(cl.r_payload[16], 4);
 	CHECK_EQ(cl.r_payload[17 + 7 + 2], DOOR_OPEN);   /* FR */
 	CHECK(req(T_CAN_CENSUS, (uint8_t[]){ 0 }, 1));
@@ -799,6 +800,248 @@ static void test_wake_blackbox(void)
 	adc[1] = 5;
 }
 
+/* ------------------------------------------------------------------ field 2026-12-19: 0x634 flood */
+
+/* A model of the truck's bus for the sleep loop: while the truck sleeps one node repeats 0x634 every ms
+ * (un-ACKed); door frames 0x245 at 10 Hz from t_doors on. PA0 follows the bus like PA11 (as in the field). */
+static struct {
+	int flood;
+	uint32_t t_flood, t_doors, t_doors_end;
+	uint32_t burst_base, burst_n;     /* burst mode: 500 ms of door frames every 36 s, burst_n times */
+	uint8_t fl, fr;
+	uint32_t stops, edge_wakes, rtc_wakes;
+} W;
+
+static int w_doors_due(uint32_t t)
+{
+	if (W.burst_n && t >= W.burst_base) {
+		uint32_t k = (t - W.burst_base) / 36000u, o = (t - W.burst_base) % 36000u;
+		if (k >= W.burst_n) return (t - W.burst_base) % 100 == 0;   /* then continuous */
+		return o >= 2000 && o < 2500 && o % 100 == 0;
+	}
+	return t >= W.t_doors && t < W.t_doors_end && (t - W.t_doors) % 100 == 0;
+}
+static int w_flood_due(uint32_t t) { return W.flood && t >= W.t_flood; }
+
+/* frames at the current ms; returns 1 if the bus carried anything */
+static int w_frames(void)
+{
+	int any = 0;
+	if (w_flood_due(now)) {
+		uint8_t d[8] = { 0, 0, 0, 0, 0, 0, 0, 1 };
+		app_can_frame(now, 0x634, 8, d);
+		any = 1;
+	}
+	if (w_doors_due(now)) { door_frame(W.fl, W.fr, 2, 2); any = 1; }
+	return any;
+}
+
+static uint8_t w_stop(uint32_t period_ms, uint8_t arm)
+{
+	W.stops++;
+	uint8_t src = WAKE_RTC;
+	uint32_t end = now + period_ms;
+	while (now < end) {
+		now++;
+		if ((arm & (SL_PA0 | SL_CAN)) && (w_flood_due(now) || w_doors_due(now))) {
+			src = (arm & SL_PA0) ? WAKE_PA0 : WAKE_CAN;   /* the frame whose edge woke us is lost */
+			break;
+		}
+	}
+	if (src == WAKE_RTC) W.rtc_wakes++; else W.edge_wakes++;
+	app_wake_begin(now);
+	return src;
+}
+
+static uint8_t w_listen(uint32_t ms, uint32_t door0)
+{
+	uint8_t edges = 0;
+	for (uint32_t i = 0; i < ms && app.door_frames == door0; i++) {
+		now++;
+		if (w_frames()) edges |= SL_PA0 | SL_CAN;
+	}
+	return edges;
+}
+
+static uint32_t w_ms(void) { return now; }
+static const struct sleep_ops w_ops = { w_stop, w_listen, w_ms };
+
+/* run with the bus model; app_poll may sleep (and move `now` on) */
+static void wrun(uint32_t ms)
+{
+	uint32_t target = now + ms;
+	while ((int32_t)(now - target) < 0) {
+		now++;
+		w_frames();
+		app_tick(now, adc);
+		app_poll(now);
+	}
+}
+
+static int count_ev(uint32_t from, uint8_t type, uint32_t *side_sum)
+{
+	struct ev_rec r[7];
+	int k = 0;
+	for (uint32_t s = from;;) {
+		int n = ev_read(s, 7, r);
+		if (n <= 0) break;
+		for (int i = 0; i < n; i++) if (r[i].type == type) { k++; if (side_sum) *side_sum += r[i].side; }
+		s = r[n - 1].seq + 1;
+	}
+	return k;
+}
+
+static void test_field_flood(void)
+{
+	fresh_flash();
+	now = 1000;
+	make_prov(TKEY, 1);
+	uint8_t img[30000];
+	uint32_t sz = make_image(img, 0, 20000, 0x000100, 1);
+	install_direct(0, img, sz, 1, 1);
+	uint8_t b[256];
+	cfg_defaults(b, MODE_AUTO);
+	CHECK_EQ(cfgs_write(b), FL_OK);
+	app_boot(0, RR_POWER, 0);
+	hwh.sleep_ops = &w_ops;
+	adc[1] = 2520;
+	memset(&W, 0, sizeof W);
+	struct ev_rec e;
+	/* truck awake: doors closed for 5 s (boot recovery retracts), then it goes to sleep: door frames stop,
+	 * one node floods 0x634 at 1 kHz */
+	W.fl = W.fr = 2; W.t_doors = now + 1; W.t_doors_end = now + 5000;
+	W.flood = 1; W.t_flood = now + 5000;
+	wrun(5000);
+	CHECK_EQ(app.motor.s[0].st, M_RETRACTED);
+	uint32_t h0 = ev_head();
+	/* the truck sleeps 10 min; then the driver opens the door: door frames resume, flood goes on */
+	uint32_t t_open = now + 600000;
+	W.fl = 1; W.t_doors = t_open; W.t_doors_end = 0xFFFFFFFFu;
+	uint32_t deployed_at = 0, woke_at = 0;
+	while (now < t_open + 5000 && !deployed_at) {
+		wrun(1);
+		if (!woke_at && app.wakes) woke_at = now;
+		if (app.motor.s[0].coil == COIL_DEPLOY) deployed_at = now;
+	}
+	CHECK_EQ(hwh.sleeps_run, 1);                     /* one sleep, no thrash */
+	CHECK_EQ(app.sleeps, 1);
+	CHECK_EQ(app.wakes, 1);
+	CHECK_EQ(W.edge_wakes, 0);                       /* the busy bus disarmed the edge wakes */
+	CHECK(W.stops >= 450 && W.stops <= 600);         /* ~1 s RTC polls with a 150 ms listen */
+	CHECK_EQ(app.listens, W.stops - 1);
+	CHECK(woke_at >= t_open && woke_at - t_open <= 1200);
+	CHECK(deployed_at && deployed_at - t_open <= 1500);
+	printf("field flood: %u STOP cycles in 10 min, awake %u ms and deploy %u ms after the first door frame\n",
+	       W.stops, woke_at - t_open, deployed_at - t_open);
+	wrun(4000);                                       /* records are written once the relays are off */
+	CHECK_EQ(app.motor.s[0].st, M_DEPLOYED);
+	CHECK_EQ(count_ev(h0, EV_SLEEP, NULL), 1);
+	CHECK(find_ev(h0, EV_SLEEP, &e) && e.a == 1 && e.b >= APP_SLEEP_IDLE_MS);
+	CHECK(find_ev(h0, EV_WAKE, &e) && e.a == WAKE_RTC && (e.b >> 16) <= 300);
+	CHECK_EQ(count_ev(h0, EV_WAKE, NULL), 1);
+	CHECK_EQ(app.motor.s[0].fault, F_NONE);
+	CHECK_EQ(app.motor.s[1].fault, F_NONE);
+	CHECK(app_adc_valid());
+	/* doors close: retract; the truck sleeps again with a quiet bus (edge wake armed) */
+	W.fl = 2;
+	wrun(10000);
+	CHECK_EQ(app.motor.s[0].st, M_RETRACTED);
+	W.flood = 0; W.t_doors_end = now;
+	uint32_t e0 = W.edge_wakes, s0 = W.stops;
+	/* 2 min quiet, then the flood starts (no doors): one edge wake, then RTC polling; 2 min later a door */
+	W.flood = 1; W.t_flood = now + 30000 + 60000 + 120000;
+	t_open = W.t_flood + 120000;
+	W.fl = 1; W.t_doors = t_open; W.t_doors_end = 0xFFFFFFFFu;
+	deployed_at = 0;
+	while (now < t_open + 5000 && !deployed_at) {
+		wrun(1);
+		if (app.motor.s[0].coil == COIL_DEPLOY) deployed_at = now;
+	}
+	CHECK_EQ(hwh.sleeps_run, 2);
+	CHECK_EQ(W.edge_wakes - e0, 1);                  /* the flood's first edge, then edges disarmed */
+	CHECK(W.stops - s0 < 160);                       /* ~15 quiet 8 s periods + ~105 busy 1 s polls */
+	CHECK(deployed_at && deployed_at - t_open <= 1500);
+	printf("quiet then flood: %u STOP cycles, %u edge wake(s), deploy %u ms after the first door frame\n",
+	       W.stops - s0, W.edge_wakes - e0, deployed_at - t_open);
+	/* SLEEP/WAKE rate limit: door bursts every ~35 s (sleep after 30 s of no door frames each time) */
+	W.fl = 2;
+	wrun(10000);
+	uint32_t h1 = ev_head(), sl0 = app.sleeps, wk0 = app.wakes;
+	W.flood = 0;
+	W.t_doors_end = now;
+	W.burst_base = now; W.burst_n = 10;
+	wrun(10 * 36000 + 1000);
+	uint32_t ssum = 0, wsum = 0;
+	int ns = count_ev(h1, EV_SLEEP, &ssum), nw = count_ev(h1, EV_WAKE, &wsum);
+	uint32_t ds = app.sleeps - sl0, dw = app.wakes - wk0;
+	CHECK(ds >= 9);
+	CHECK(ns <= 7 && nw <= 7);                       /* one per minute: 6 min */
+	CHECK(ns + ssum <= ds && ns + ssum + 1 >= ds);   /* counts carried in side (the last ones still pending) */
+	CHECK(nw + wsum <= dw && nw + wsum + 1 >= dw);
+	printf("rate limit: %u sleeps / %u wakes -> %d SLEEP and %d WAKE records\n", ds, dw, ns, nw);
+	/* a frame stamped after app.now (interrupt between the main loop's clock read and its use) */
+	wrun(1000);                                       /* doors continuous again (closed) */
+	uint32_t k0 = app.now;
+	door_frame(2, 2, 2, 2);
+	app.doors.st[0].last_ms = k0 + 3;
+	app.can.last_ms = k0 + 3;
+	CHECK_EQ(doors_rule_val(&app.doors, k0, 0), DOOR_CLOSED);
+	CHECK(!app_sleep_ok());
+	hwh.sleep_ops = NULL;
+	adc[1] = 5;
+}
+
+/* Shifted ADC scan (field): implausible temperature slot -> data not known good, no weld, chain restarted;
+ * after a wake the weld check waits for known-good data and a weld must persist. */
+static void test_adc_shift(void)
+{
+	fresh_flash();
+	now = 1000;
+	make_prov(TKEY, 1);
+	uint8_t img[30000];
+	uint32_t sz = make_image(img, 0, 20000, 0x000100, 1);
+	install_direct(0, img, sz, 1, 1);
+	uint8_t b[256];
+	cfg_defaults(b, MODE_AUTO);
+	CHECK_EQ(cfgs_write(b), FL_OK);
+	app_boot(0, RR_POWER, 0);
+	adc[0] = 10; adc[1] = 2760; adc[2] = 10; adc[3] = 1700;
+	run(2000);
+	CHECK(app_adc_valid());
+	CHECK_EQ(app.supply_dv, 138);
+	uint8_t r0 = adc_restarts;
+	/* the field pattern: every channel reads its neighbour */
+	adc[0] = 1686; adc[1] = 2; adc[2] = 2770; adc[3] = 2;
+	run(3000);
+	CHECK(!app_adc_valid());
+	CHECK_EQ(app.motor.s[0].fault, F_NONE);
+	CHECK_EQ(app.motor.s[1].fault, F_NONE);
+	CHECK_EQ(app.supply_dv, 138);                    /* the last good supply reading is kept */
+	CHECK((uint8_t)(adc_restarts - r0) >= 10);        /* restarted, at most every 200 ms */
+	CHECK((uint8_t)(adc_restarts - r0) <= 16);
+	login();
+	CHECK(req(T_STATUS, NULL, 0));
+	CHECK_EQ(cl.r_payload[17] & 1, 0);
+	/* the restart worked */
+	adc[0] = 10; adc[1] = 2760; adc[2] = 10; adc[3] = 1700;
+	run(100);
+	CHECK(app_adc_valid());
+	CHECK(req(T_STATUS, NULL, 0));
+	CHECK_EQ(cl.r_payload[17] & 1, 1);
+	/* wake: the first samples are not trusted; a short spike is no weld, a lasting one is */
+	app_wake_begin(now);
+	app_woke(now, WAKE_RTC);
+	adc[0] = 1500;
+	run(50);
+	CHECK(!app_adc_valid());
+	run(MOTOR_WELD_HOLD_MS);
+	CHECK_EQ(app.motor.s[0].fault, F_NONE);          /* 64 ms to known-good + less than the hold time */
+	run(100);
+	CHECK_EQ(app.motor.s[0].fault, F_WELD);
+	adc[0] = 10;
+	adc[1] = 5;
+}
+
 /* Rollback is logged once: B newer but bad, running A. */
 static void test_rollback_event(void)
 {
@@ -872,6 +1115,8 @@ int main(int argc, char **argv)
 	test_evlog_sweep();
 	test_app();
 	test_wake_blackbox();
+	test_field_flood();
+	test_adc_shift();
 	test_rollback_event();
 	test_confirm_cut();
 	T_END("test_app");

@@ -2,6 +2,7 @@
 #include "cfgstore.h"
 #include "hw.h"
 #include "relay.h"
+#include "tm.h"
 #include "../../common/flash.h"
 #include "../../common/hal.h"
 #include "../../common/layout.h"
@@ -81,7 +82,7 @@ static int write_cfg(const uint8_t b[CFG_SIZE])
 
 static int speed_valid(void)
 {
-	return app.speed.enabled && app.speed_seen && app.now - app.speed_ms < 500;
+	return app.speed.enabled && app.speed_seen && ms_since(app.now, app.speed_ms) < 500;
 }
 
 /* ------------------------------------------------------------------ status */
@@ -111,7 +112,7 @@ void app_status(uint8_t o[64])
 	wr16(o + 14, app.supply_dv);
 	o[16] = (uint8_t)app.temp_c;
 	wr16(o + 42, app.can.fps);
-	uint32_t age = app.can.frames ? app.now - app.can.last_ms : 0xFFFF;
+	uint32_t age = app.can.frames ? ms_since(app.now, app.can.last_ms) : 0xFFFF;
 	wr16(o + 44, (uint16_t)(age > 0xFFFF ? 0xFFFF : age));
 	uint8_t rec, tec, lec;
 	hw_can_errors(&rec, &tec, &lec);
@@ -121,6 +122,7 @@ void app_status(uint8_t o[64])
 	wr32(o + 54, ev_head());
 	o[58] = app.cfg[CO_BITRATE];
 	o[13] = adc_restarts;
+	o[17] = (uint8_t)((app_adc_valid() ? 1 : 0) | (app.sleep_busy ? 2 : 0));
 }
 
 /* ------------------------------------------------------------------ protocol */
@@ -281,7 +283,7 @@ static int handle(uint8_t t, const uint8_t *p, size_t n, uint8_t *r, uint8_t *rt
 		hw_can_errors(&rec, &tec, &lec);
 		r[0] = app.cfg[CO_BITRATE];
 		wr16(r + 1, app.can.fps);
-		uint32_t age = app.can.frames ? app.now - app.can.last_ms : 0xFFFF;
+		uint32_t age = app.can.frames ? ms_since(app.now, app.can.last_ms) : 0xFFFF;
 		wr16(r + 3, (uint16_t)(age > 0xFFFF ? 0xFFFF : age));
 		r[5] = rec; r[6] = tec; r[7] = lec;
 		wr32(r + 8, app.can.overruns);
@@ -290,7 +292,7 @@ static int handle(uint8_t t, const uint8_t *p, size_t n, uint8_t *r, uint8_t *rt
 		for (int i = 0; i < app.doors.n; i++) {
 			const struct door_state *s = &app.doors.st[i];
 			uint8_t *e = r + 17 + 7 * i;
-			uint32_t a = s->seen ? app.now - s->last_ms : 0xFFFF;
+			uint32_t a = s->seen ? ms_since(app.now, s->last_ms) : 0xFFFF;
 			wr16(e, (uint16_t)(a > 0xFFFF ? 0xFFFF : a));
 			e[2] = doors_rule_val(&app.doors, app.now, i);
 			wr16(e + 3, (uint16_t)(s->csum_fail > 0xFFFF ? 0xFFFF : s->csum_fail));
@@ -299,10 +301,11 @@ static int handle(uint8_t t, const uint8_t *p, size_t n, uint8_t *r, uint8_t *rt
 		/* extension (2026-12-19): sleep/wake and bus-loss counters, stale episodes per rule */
 		uint8_t *x = r + 17 + 7 * app.doors.n;
 		uint32_t longest = app.longest_silent_ms;
-		if (!app.can_alive && app.now - app.silent_t0 > longest) longest = app.now - app.silent_t0;
+		if (!app.can_alive && ms_since(app.now, app.silent_t0) > longest) longest = ms_since(app.now, app.silent_t0);
 		wr32(x, app.wakes); wr32(x + 4, app.sleeps); wr32(x + 8, app.silent_eps); wr32(x + 12, longest);
 		for (int i = 0; i < app.doors.n; i++) x[16 + i] = app.stale_eps[i];
-		return 17 + 7 * app.doors.n + 16 + app.doors.n;
+		wr32(x + 16 + app.doors.n, app.listens);   /* extension 1.0.4 */
+		return 17 + 7 * app.doors.n + 16 + app.doors.n + 4;
 	}
 	case T_CAN_CENSUS:
 		if (n != 1) break;
@@ -414,7 +417,17 @@ void app_tick(uint32_t now, const uint16_t adc[4])
 {
 	app.ticks++;
 	memcpy(app.adc, adc, sizeof app.adc);
-	if (!relays_on()) {
+	if (adc[3] >= APP_ADC_TEMP_MIN && adc[3] <= APP_ADC_TEMP_MAX) {
+		if (app.adc_good < 0xFFFF) app.adc_good++;
+		app.adc_bad_n = 0;
+	} else {
+		app.adc_good = 0;
+		app.supply_acc = 0;
+		app.supply_n = 0;
+		if (app.adc_bad_n < 0xFF && ++app.adc_bad_n == APP_ADC_BAD_RESTART) app.adc_restart_req = 1;
+	}
+	int valid = app.adc_good >= APP_ADC_GOOD_N;
+	if (valid && !relays_on()) {
 		app.supply_acc += adc[1];
 		if (++app.supply_n == 64) {
 			app.supply_dv = (uint16_t)(app.supply_acc / 64u / 20u);   /* V x 10 = counts / 20 (stock) */
@@ -429,6 +442,7 @@ void app_tick(uint32_t now, const uint16_t adc[4])
 	in.supply_dv = motor_supply();
 	in.cmd[0] = app.pend_cmd[0];
 	in.cmd[1] = app.pend_cmd[1];
+	in.adc_bad = !valid;
 	app.pend_cmd[0] = app.pend_cmd[1] = CMD_NONE;
 	motor_step(&app.motor, &in);
 	hw_relays(relay_pins(app.motor.s[0].coil, app.motor.s[1].coil, app.motor_reverse));
@@ -437,7 +451,7 @@ void app_tick(uint32_t now, const uint16_t adc[4])
 void app_can_frame(uint32_t now, uint16_t id, uint8_t dlc, const uint8_t *d)
 {
 	canmon_frame(&app.can, now, id, dlc, d);
-	doors_feed(&app.doors, now, id, d, dlc);
+	if (doors_feed(&app.doors, now, id, d, dlc)) app.door_frames++;
 	if (app.wake_armed) {
 		if (app.wake_frame_dt == 0xFFFFFFFFu) app.wake_frame_dt = now - app.t_wake;
 		for (int i = 0; i < app.doors.n; i++)
@@ -504,8 +518,16 @@ static void emit_wake(void)
 {
 	uint32_t f = app.wake_frame_dt, v = app.wake_armed ? 0xFFFFFFFFu : app.wake_valid_dt;
 	app.wake_armed = 0;
-	queue_ev(EV_WAKE, 0, app.wake_src, sat16(v) << 16 | sat16(f));
 	app.wake_pending = 0;
+	if (app.wake_log_any && app.now - app.t_wake_log < APP_LOG_RATE_MS) {
+		if (app.wakes_unlogged < 0xFFFF) app.wakes_unlogged++;
+		return;
+	}
+	queue_ev(EV_WAKE, (uint8_t)(app.wakes_unlogged > 0xFF ? 0xFF : app.wakes_unlogged), app.wake_src,
+		 sat16(v) << 16 | sat16(f));
+	app.wakes_unlogged = 0;
+	app.wake_log_any = 1;
+	app.t_wake_log = app.now;
 }
 
 static void detect_events(void)
@@ -564,8 +586,8 @@ static void detect_events(void)
 		if (!app.can_alive) {
 			app.silent_eps++;
 			app.silent_t0 = app.can.frames ? app.can.last_ms : app.t_boot;
-		} else if (now - app.silent_t0 > app.longest_silent_ms) {
-			app.longest_silent_ms = now - app.silent_t0;
+		} else if (ms_since(now, app.silent_t0) > app.longest_silent_ms) {
+			app.longest_silent_ms = ms_since(now, app.silent_t0);
 		}
 		app.prev_can_alive = app.can_alive;
 	}
@@ -610,7 +632,7 @@ static void poll10(void)
 		app.inhibit_pb0 = 0;
 	}
 	/* CAN alive; after boot the bus gets silent_ms of grace before the silent rule applies */
-	app.can_alive = app.can.frames ? now - app.can.last_ms < app.motor.cfg.silent_ms
+	app.can_alive = app.can.frames ? ms_since(now, app.can.last_ms) < app.motor.cfg.silent_ms
 				       : now - app.t_boot < app.motor.cfg.silent_ms;
 	update_inputs();
 	uint8_t dl = doors_side(&app.doors, now, SIDE_LEFT), dr = doors_side(&app.doors, now, SIDE_RIGHT);
@@ -620,22 +642,38 @@ static void poll10(void)
 	int32_t mv = (int32_t)app.adc[3] * 3300 / 4096;
 	app.temp_c = (int8_t)((1430 - mv) * 10 / 43 + 14);
 	/* LEDs: heartbeat 1 Hz with valid door signals, fast without them, slow with no traffic */
-	uint32_t period = !app.can.frames || now - app.can.last_ms > 2000 ? 2000 : (dl == DOOR_INVALID ? 200 : 1000);
+	uint32_t period = !app.can.frames || ms_since(now, app.can.last_ms) > 2000 ? 2000 : (dl == DOOR_INVALID ? 200 : 1000);
 	hw_leds((now % period) < period / 2, dl == DOOR_OPEN, dr == DOOR_OPEN);
 }
 
-/* Sleep as stock (ARCHITECTURE.md section 5): 30 s without a CAN frame (60 s after boot), no session, no relay,
+/* Time of the last door frame a rule accepted (or of the boot / last wake, whichever is newer). With no door
+ * rule enabled, the last frame of any kind. */
+static uint32_t last_door_ms(void)
+{
+	uint32_t last = app.sleep_timer_base;
+	int rules = 0;
+	for (int i = 0; i < app.doors.n; i++) {
+		if (!app.doors.rule[i].enabled) continue;
+		rules = 1;
+		if (app.doors.st[i].seen && (int32_t)(app.doors.st[i].last_ms - last) > 0) last = app.doors.st[i].last_ms;
+	}
+	if (!rules && app.can.frames && (int32_t)(app.can.last_ms - last) > 0) last = app.can.last_ms;
+	return last;
+}
+
+/* Sleep (ARCHITECTURE.md section 5): 30 s without a valid door frame (60 s after boot), no session, no relay,
  * confirmed image, nothing pending, and no board out while the automatic logic owns it (the CAN-silent retract
- * must run first). options bit0 disables sleep; so does no_12v (bench supply). */
+ * must run first). Other traffic does not keep the box awake: while the truck sleeps one node can repeat an
+ * unacknowledged frame for ever (field 2026-12-19: 0x634 at ~3.5 kHz). options bit0 disables sleep; so does
+ * no_12v (bench supply). */
 int app_sleep_ok(void)
 {
 	if (app.options & CFG_OPT_NO_SLEEP) return 0;
 	if (no_12v() && !(app.options & CFG_OPT_BENCH_SLEEP)) return 0;   /* bench (3.3 V debug supply): stay reachable */
 	if (!app.confirmed || sess_authed(&app.sess) || relays_on() || app.pend_cmd[0] || app.pend_cmd[1]) return 0;
 	if (app.evq_n || app.action != ACT_NONE || app.pulse_until) return 0;
-	uint32_t last = app.sleep_timer_base;
-	if (app.can.frames && (int32_t)(app.can.last_ms - last) > 0) last = app.can.last_ms;
-	if (app.now - last < APP_SLEEP_IDLE_MS || app.now - app.t_boot < APP_SLEEP_BOOT_MS) return 0;
+	if (ms_since(app.now, last_door_ms()) < APP_SLEEP_IDLE_MS || ms_since(app.now, app.t_boot) < APP_SLEEP_BOOT_MS)
+		return 0;
 	int automatic = app.motor.cfg.auto_enabled && !app.min.inhibit;
 	for (int s = 0; s < 2; s++) {
 		uint8_t st = app.motor.s[s].st;
@@ -651,10 +689,57 @@ void app_wake_begin(uint32_t now)
 	app.wake_armed = 1;
 }
 
+int app_adc_valid(void) { return app.adc_good >= APP_ADC_GOOD_N; }
+
+static void adc_restart(void)
+{
+	uint32_t k = hw_irq_save();
+	app.adc_good = 0;
+	app.adc_bad_n = 0;
+	app.adc_restart_req = 0;
+	app.supply_acc = 0;
+	app.supply_n = 0;
+	hw_irq_restore(k);
+	app.t_adc_restart = app.now;
+	hw_tick_stalled();
+}
+
+/* The sleep loop (field 2026-12-19). The CAN RX edge (and PA0, which follows the bus on this board) is a wake
+ * source only while the bus is quiet; with traffic but no door frames (one node repeating an unacknowledged
+ * frame while the truck sleeps) the edges never stop, so the RTC wakes every second instead. Every wake
+ * listens for door frames; only a door frame a rule accepts ends the sleep, anything else goes back to STOP
+ * without a record (counted in `listens`). Worst-case latency to a door frame: about 1.2 s. */
+uint8_t app_sleep_run(const struct sleep_ops *o)
+{
+	uint32_t d0 = app.door_frames;
+	uint8_t busy = o->listen(SLEEP_PROBE_MS, d0);
+	if (app.door_frames != d0) { app_wake_begin(o->ms()); return WAKE_CAN; }   /* a door frame right now */
+	for (;;) {
+		uint8_t arm = (uint8_t)(~busy & (SL_PA0 | SL_CAN));
+		app.sleep_busy = (busy & SL_CAN) != 0;
+		uint8_t src = o->stop(arm & SL_CAN ? SLEEP_QUIET_PERIOD_MS : SLEEP_BUSY_PERIOD_MS, arm);
+		d0 = app.door_frames;
+		uint32_t f0 = app.can.frames;
+		uint8_t seen = o->listen(src == WAKE_RTC ? SLEEP_LISTEN_MS : SLEEP_EDGE_LISTEN_MS, d0);
+		if (app.door_frames != d0) return src;
+		app.listens++;
+		busy = seen;
+		if (app.can.frames != f0) busy |= SL_CAN;
+	}
+}
+
 void app_woke(uint32_t now, uint8_t src)
 {
 	app.now = now;
 	app.t_ticks_seen = now;
+	{
+		uint32_t k = hw_irq_save();
+		app.adc_good = 0;            /* the ADC was restarted: data not known good yet */
+		app.adc_bad_n = 0;
+		app.supply_acc = 0;
+		app.supply_n = 0;
+		hw_irq_restore(k);
+	}
 	app.sleep_timer_base = now;
 	app.wakes++;
 	app.wake_src = src;
@@ -688,7 +773,9 @@ void app_poll(uint32_t now)
 	}
 	/* watchdog: only if the 1 kHz tick (timer + ADC + motor) ran since the last feed */
 	if (app.ticks != app.ticks_seen) { app.ticks_seen = app.ticks; app.t_ticks_seen = now; hw_feed_wdt(); }
-	else if (now - app.t_ticks_seen >= 50) { app.t_ticks_seen = now; hw_tick_stalled(); }
+	else if (ms_since(now, app.t_ticks_seen) >= 50) { app.t_ticks_seen = now; adc_restart(); }
+	/* implausible ADC data (shifted scan): restart the chain, at most every 200 ms */
+	if (app.adc_restart_req && ms_since(now, app.t_adc_restart) >= 200) adc_restart();
 	struct handoff *h = hw_handoff();
 	if (!app.healthy_done && now - app.t_boot >= APP_HEALTHY_MS) {
 		app.healthy_done = 1;
@@ -707,13 +794,22 @@ void app_poll(uint32_t now)
 		if (app.action == ACT_DFU) h->request = 1;
 		hw_reset();
 	}
-	/* sleep: first log SLEEP (a = 1 bus idle, b = ms since the last frame), sleep once it is written */
+	/* sleep: first log SLEEP (a = 1 no door frames, b = ms since the last door frame; side = sleeps not logged
+	 * since the previous record, at most one record a minute), sleep once it is written */
 	if (app_sleep_ok()) {
 		if (!app.sleep_logged) {
 			if (app.wake_pending) emit_wake();   /* no valid door frame since the wake: saturated */
 			app.sleep_logged = 1;
 			app.sleeps++;
-			queue_ev(EV_SLEEP, 0, 1, app.can.frames ? now - app.can.last_ms : now - app.t_boot);
+			if (!app.sleep_log_any || now - app.t_sleep_log >= APP_LOG_RATE_MS) {
+				queue_ev(EV_SLEEP, (uint8_t)(app.sleeps_unlogged > 0xFF ? 0xFF : app.sleeps_unlogged), 1,
+					 ms_since(now, last_door_ms()));
+				app.sleeps_unlogged = 0;
+				app.sleep_log_any = 1;
+				app.t_sleep_log = now;
+			} else if (app.sleeps_unlogged < 0xFFFF) {
+				app.sleeps_unlogged++;
+			}
 		} else {
 			hw_sleep();   /* returns after a wake; the platform calls app_wake_begin() and app_woke() */
 		}

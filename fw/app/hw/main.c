@@ -164,11 +164,23 @@ void sys_tick_handler(void) { plat_ms++; }
 
 /* ------------------------------------------------------------------ ADC: TIM3 TRGO 1 kHz -> scan -> DMA */
 
+/* Field 2026-12-19: after STOP wakes the scan landed one DMA position off (a stale conversion result was
+ * moved as soon as DMA was enabled), so every channel read its neighbour. Each start therefore resets the
+ * ADC and TIM3 through RCC, clears the DMA flags, and drains DR before DMA is enabled; app_tick() checks the
+ * temperature slot and asks for a restart if the order is wrong. */
 static void adc_init_once(void)
 {
+	nvic_disable_irq(NVIC_DMA1_CHANNEL1_IRQ);
 	RCC_APB2ENR |= RCC_APB2ENR_ADC1EN;
 	RCC_APB1ENR |= RCC_APB1ENR_TIM3EN;
 	RCC_AHBENR |= RCC_AHBENR_DMA1EN;
+	TIM3_CR1 = 0;
+	DMA1_CCR1 = 0;
+	DMA1_IFCR = DMA_IFCR_CGIF1 | DMA_IFCR_CTCIF1 | DMA_IFCR_CHTIF1 | DMA_IFCR_CTEIF1;
+	RCC_APB2RSTR |= RCC_APB2RSTR_ADC1RST;
+	RCC_APB2RSTR &= ~RCC_APB2RSTR_ADC1RST;
+	RCC_APB1RSTR |= RCC_APB1RSTR_TIM3RST;
+	RCC_APB1RSTR &= ~RCC_APB1RSTR_TIM3RST;
 	ADC1_CR2 = 0;
 	ADC1_CR1 = ADC_CR1_SCAN;
 	/* sample times: 55.5 cycles for the pins, 239.5 for the temperature sensor (needs >= 17 us) */
@@ -182,6 +194,8 @@ static void adc_init_once(void)
 	for (uint32_t n = 0; (ADC1_CR2 & ADC_CR2_RSTCAL) && n < 100000; n++) {}
 	ADC1_CR2 |= ADC_CR2_CAL;
 	for (uint32_t n = 0; (ADC1_CR2 & ADC_CR2_CAL) && n < 100000; n++) {}
+	(void)ADC1_DR;                                   /* no stale result for the DMA to pick up first */
+	ADC1_SR = 0;
 	/* DMA1 channel 1, circular, 4 half-words, TC interrupt */
 	DMA1_CCR1 = 0;
 	DMA1_CPAR1 = (uint32_t)&ADC1_DR;
@@ -250,9 +264,14 @@ void dma1_channel1_isr(void)
 
 static const uint16_t can_presc[3] = { 6, 12, 24 };   /* 500k, 250k, 125k at 24 MHz with 8 tq */
 
+static uint8_t can_br, can_n;
+static uint16_t can_ids[12];
+
 void hw_can_config(uint8_t br, const uint16_t *ids, int n)
 {
 	if (br > 2) br = 0;
+	if (n > 12) n = 12;
+	if (ids != can_ids) { can_br = br; can_n = (uint8_t)n; for (int i = 0; i < n; i++) can_ids[i] = ids[i]; }
 	RCC_APB1ENR |= RCC_APB1ENR_CAN1EN;
 	nvic_disable_irq(NVIC_USB_LP_CAN_RX0_IRQ);
 	nvic_disable_irq(NVIC_CAN_RX1_IRQ);
@@ -364,14 +383,24 @@ static void rtc_alarm_in(uint32_t ticks)
 	rtc_wait();
 }
 
-/* Clocks, tick and CAN back after STOP (STOP leaves HSI as SYSCLK). The CAN cell needs 11 recessive bits to
- * resync, so it receives within a few ms of this; the frame whose first edge woke us is normally lost. */
+/* Clocks, tick and CAN back after STOP (STOP leaves HSI as SYSCLK), with a check: SYSCLK must be the PLL
+ * again (retried); if the CPU clock changed (crystal lost, PLL failed) everything whose timing derives from
+ * it (CAN bit timing, UART baud) is set up again. The CAN cell needs 11 recessive bits to resync, so it
+ * receives within a few ms of this; the frame whose first edge woke us is normally lost. */
 static void wake_clocks(uint32_t t0)
 {
-	clock_24mhz();
+	uint8_t mhz0 = plat_cpu_mhz;
+	for (int k = 0; k < 3; k++) {
+		clock_24mhz();
+		if ((RCC_CFGR & RCC_CFGR_SWS) == (RCC_CFGR_SWS_SYSCLKSEL_PLLCLK << 2)) break;
+	}
 	plat_ms += (rtc_cnt() - t0) * 100u;
 	plat_systick_1ms();
 	CAN_MCR(CAN1) &= ~CAN_MCR_SLEEP;
+	if (plat_cpu_mhz != mhz0) {
+		hw_can_config(can_br, can_ids, can_n);
+		plat_uart_init();
+	}
 }
 
 static void stop_clocks(void)
@@ -380,17 +409,58 @@ static void stop_clocks(void)
 	STK_CSR &= ~STK_CSR_ENABLE;
 }
 
-/* Sleep as stock, plus two CAN wake paths (ARCHITECTURE.md section 5):
- * - PA11 (CAN RX) falling edge on EXTI11: the first dominant bit wakes the MCU. EXTI taps the pin's input
- *   whatever the peripheral mode, so the pin stays configured for the CAN cell. This needs the transceiver
- *   to stay powered (normal/standby with RX active) while the truck sleeps, which is how the stock board's
- *   12 V-fed transceiver behaves; verified in the truck, not on the 3.3 V bench.
- * - every RTC alarm (~8 s): a 150 ms CAN listen (a 10 Hz door frame shows up at least once); traffic heard
- *   means stay awake (wake source RTC).
- * PA0 rising (stock) also wakes. The IWDG runs at 12.8 s while asleep and is fed at every alarm. */
+/* Sleep loop primitives for app_sleep_run() (policy in app.c; ARCHITECTURE.md section 5). PA0 and PA11 (CAN
+ * RX) are EXTI lines 0 and 11: armed (IMR + NVIC) as wake sources only when app_sleep_run() asks for them; while
+ * listening they are edge detectors only (IMR set, NVIC off, pending bits read afterwards). */
+static uint8_t sl_stop(uint32_t period_ms, uint8_t arm)
+{
+	nvic_disable_irq(NVIC_EXTI0_IRQ);
+	nvic_disable_irq(NVIC_EXTI15_10_IRQ);
+	stop_clocks();
+	woke_pin = 0;
+	uint32_t imr = EXTI17 | ((arm & SL_PA0) ? EXTI0 : 0) | ((arm & SL_CAN) ? EXTI11 : 0);
+	EXTI_IMR = (EXTI_IMR & ~(EXTI0 | EXTI11 | EXTI17)) | imr;
+	EXTI_PR = EXTI0 | EXTI11 | EXTI17;
+	nvic_clear_pending_irq(NVIC_EXTI0_IRQ);
+	nvic_clear_pending_irq(NVIC_EXTI15_10_IRQ);
+	if (arm & SL_PA0) nvic_enable_irq(NVIC_EXTI0_IRQ);
+	if (arm & SL_CAN) nvic_enable_irq(NVIC_EXTI15_10_IRQ);
+	uint32_t t0 = rtc_cnt();
+	uint32_t ticks = period_ms / 100u;
+	rtc_alarm_in(ticks ? ticks : 1);
+	PWR_CR = (PWR_CR & ~PWR_CR_PDDS) | PWR_CR_LPDS | PWR_CR_CWUF;
+	SCB_SCR |= SCB_SCR_SLEEPDEEP;
+	__asm__ volatile("wfi");
+	SCB_SCR &= ~SCB_SCR_SLEEPDEEP;
+	plat_iwdg_feed();
+	wake_clocks(t0);
+	nvic_disable_irq(NVIC_EXTI0_IRQ);
+	nvic_disable_irq(NVIC_EXTI15_10_IRQ);
+	app_wake_begin(plat_ms);
+	return woke_pin ? woke_src : WAKE_RTC;
+}
+
+static uint8_t sl_listen(uint32_t ms, uint32_t door0)
+{
+	nvic_disable_irq(NVIC_EXTI0_IRQ);
+	nvic_disable_irq(NVIC_EXTI15_10_IRQ);
+	EXTI_IMR |= EXTI0 | EXTI11;
+	EXTI_PR = EXTI0 | EXTI11;
+	uint32_t t = plat_ms;
+	while (plat_ms - t < ms && app.door_frames == door0) __asm__ volatile("wfi");
+	uint32_t pr = EXTI_PR;
+	EXTI_PR = EXTI0 | EXTI11;
+	EXTI_IMR &= ~(EXTI0 | EXTI11);
+	return (uint8_t)(((pr & EXTI0) ? SL_PA0 : 0) | ((pr & EXTI11) ? SL_CAN : 0));
+}
+
+static uint32_t sl_ms(void) { return plat_ms; }
+
+static const struct sleep_ops sl_ops = { sl_stop, sl_listen, sl_ms };
+
+/* Sleep: outputs off, ADC stopped, IWDG 12.8 s (fed at every wake), RTC alarm, then the loop in app.c. */
 void hw_sleep(void)
 {
-	/* outputs to the sleep state */
 	hw_relays(0);
 	GPIOB_BSRR = ((uint32_t)GPIO3 << 16) | GPIO4 | GPIO5;   /* heartbeat off, door LEDs off */
 	hw_ble_power(0);
@@ -400,40 +470,18 @@ void hw_sleep(void)
 	rtc_init();
 	AFIO_EXTICR1 &= ~0xFu;                 /* EXTI0 = PA0 */
 	AFIO_EXTICR3 &= ~(0xFu << 12);         /* EXTI11 = PA11 */
-	EXTI_PR = EXTI0 | EXTI11 | EXTI17;
 	EXTI_RTSR = (EXTI_RTSR | EXTI0 | EXTI17) & ~EXTI11;
 	EXTI_FTSR = (EXTI_FTSR | EXTI11) & ~(EXTI0 | EXTI17);
+	EXTI_PR = EXTI0 | EXTI11 | EXTI17;
 	RTC_CRH |= RTC_CRH_ALRIE;
-	nvic_enable_irq(NVIC_EXTI0_IRQ);
-	nvic_enable_irq(NVIC_EXTI15_10_IRQ);
 	nvic_enable_irq(NVIC_RTC_ALARM_IRQ);
-	stop_clocks();
-	woke_pin = 0;
-	uint8_t src = WAKE_RTC;
-	for (;;) {
-		EXTI_PR = EXTI11;
-		EXTI_IMR |= EXTI0 | EXTI11 | EXTI17;
-		uint32_t t0 = rtc_cnt();
-		rtc_alarm_in(80);
-		PWR_CR = (PWR_CR & ~PWR_CR_PDDS) | PWR_CR_LPDS | PWR_CR_CWUF;
-		SCB_SCR |= SCB_SCR_SLEEPDEEP;
-		__asm__ volatile("wfi");
-		SCB_SCR &= ~SCB_SCR_SLEEPDEEP;
-		plat_iwdg_feed();
-		wake_clocks(t0);
-		app_wake_begin(plat_ms);
-		if (woke_pin) { src = woke_src; break; }
-		/* RTC alarm: listen for traffic (EXTI11 off so the edges do not count as an edge wake) */
-		EXTI_IMR &= ~EXTI11;
-		uint32_t f0 = app.can.frames, tl = plat_ms;
-		while (plat_ms - tl < 150 && app.can.frames == f0 && !woke_pin) __asm__ volatile("wfi");
-		if (app.can.frames != f0) { src = WAKE_RTC; break; }
-		if (woke_pin) { src = woke_src; break; }
-		stop_clocks();
-	}
-	/* awake: IWDG 1 s, ADC, BLE */
+	uint8_t src = app_sleep_run(&sl_ops);
+	/* awake: IWDG 1 s, ADC (full restart; app_tick() checks it), BLE */
 	EXTI_IMR &= ~(EXTI0 | EXTI11 | EXTI17);
+	nvic_disable_irq(NVIC_EXTI0_IRQ);
+	nvic_disable_irq(NVIC_EXTI15_10_IRQ);
 	RTC_CRH &= ~RTC_CRH_ALRIE;
+	plat_iwdg_feed();
 	plat_iwdg_timeout(0);
 	adc_init();
 	hw_ble_power(1);

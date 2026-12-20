@@ -162,7 +162,12 @@ static void rate_limit_never_blocks_retract(void)
 static void weld(void)
 {
 	reset(); run(1000);
-	in.current[0] = 1500; run(10);
+	in.current[0] = 1500; run(MOTOR_WELD_HOLD_MS - 10);
+	CHECK(m.s[0].st != M_FAULT);                  /* not from a few samples */
+	in.current[0] = 0; run(10);
+	in.current[0] = 1500; in.adc_bad = true; run(1000);
+	CHECK(m.s[0].st != M_FAULT);                  /* never on ADC data not known good */
+	in.adc_bad = false; run(MOTOR_WELD_HOLD_MS + 10);
 	CHECK(m.s[0].st == M_FAULT && m.s[0].fault == F_WELD);
 	in.current[0] = 0; door(0, DOOR_OPEN); run(100);
 	CHECK(m.s[0].coil == COIL_OFF);               /* door event does not clear a weld */

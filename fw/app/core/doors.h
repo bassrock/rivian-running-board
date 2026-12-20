@@ -44,7 +44,8 @@ struct doors {
 };
 
 void doors_default(struct doors *d);           /* Rivian Gen1 0x245 byte 2, four doors */
-void doors_feed(struct doors *d, uint32_t now_ms, uint16_t id, const uint8_t *data, uint8_t len);
+/* returns the number of rules that accepted the frame (checksum and counter good) */
+int doors_feed(struct doors *d, uint32_t now_ms, uint16_t id, const uint8_t *data, uint8_t len);
 /* Per side: DOOR_OPEN if any valid door on that side is open; DOOR_CLOSED if every door on that side
  * is valid and closed; otherwise DOOR_INVALID. */
 uint8_t doors_side(const struct doors *d, uint32_t now_ms, uint8_t side);
