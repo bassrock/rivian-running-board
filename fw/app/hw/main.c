@@ -291,10 +291,10 @@ void hw_can_errors(uint8_t *rec, uint8_t *tec, uint8_t *lec)
 
 /* ------------------------------------------------------------------ sleep (STOP), as stock */
 
-static volatile uint8_t woke_pin;
+static volatile uint8_t woke_pin, woke_src;
 
-void exti0_isr(void) { EXTI_PR = EXTI0; woke_pin = 1; }
-void exti15_10_isr(void) { EXTI_PR = EXTI11; woke_pin = 1; }
+void exti0_isr(void) { EXTI_PR = EXTI0; woke_pin = 1; woke_src = WAKE_PA0; }
+void exti15_10_isr(void) { EXTI_PR = EXTI11; woke_pin = 1; woke_src = WAKE_CAN; }
 void rtc_alarm_isr(void) { EXTI_PR = EXTI17; RTC_CRL &= ~RTC_CRL_ALRF; }
 
 static void rtc_wait(void) { for (uint32_t n = 0; !(RTC_CRL & RTC_CRL_RTOFF) && n < 100000; n++) {} }
@@ -334,6 +334,30 @@ static void rtc_alarm_in(uint32_t ticks)
 	rtc_wait();
 }
 
+/* Clocks, tick and CAN back after STOP (STOP leaves HSI as SYSCLK). The CAN cell needs 11 recessive bits to
+ * resync, so it receives within a few ms of this; the frame whose first edge woke us is normally lost. */
+static void wake_clocks(uint32_t t0)
+{
+	clock_24mhz();
+	plat_ms += (rtc_cnt() - t0) * 100u;
+	plat_systick_1ms();
+	CAN_MCR(CAN1) &= ~CAN_MCR_SLEEP;
+}
+
+static void stop_clocks(void)
+{
+	CAN_MCR(CAN1) |= CAN_MCR_SLEEP;
+	STK_CSR &= ~STK_CSR_ENABLE;
+}
+
+/* Sleep as stock, plus two CAN wake paths (ARCHITECTURE.md section 5):
+ * - PA11 (CAN RX) falling edge on EXTI11: the first dominant bit wakes the MCU. EXTI taps the pin's input
+ *   whatever the peripheral mode, so the pin stays configured for the CAN cell. This needs the transceiver
+ *   to stay powered (normal/standby with RX active) while the truck sleeps, which is how the stock board's
+ *   12 V-fed transceiver behaves; verified in the truck, not on the 3.3 V bench.
+ * - every RTC alarm (~8 s): a 150 ms CAN listen (a 10 Hz door frame shows up at least once); traffic heard
+ *   means stay awake (wake source RTC).
+ * PA0 rising (stock) also wakes. The IWDG runs at 12.8 s while asleep and is fed at every alarm. */
 void hw_sleep(void)
 {
 	/* outputs to the sleep state */
@@ -341,43 +365,49 @@ void hw_sleep(void)
 	GPIOB_BSRR = ((uint32_t)GPIO3 << 16) | GPIO4 | GPIO5;   /* heartbeat off, door LEDs off */
 	hw_ble_power(0);
 	adc_stop();
-	CAN_MCR(CAN1) |= CAN_MCR_SLEEP;
 	plat_iwdg_feed();
 	plat_iwdg_timeout(1);
 	rtc_init();
-	uint32_t t0 = rtc_cnt();
-	/* wake sources: PA0 rising (stock) and PA11 falling (CAN RX, any bus activity) */
-	AFIO_EXTICR1 &= ~0xFu;
-	AFIO_EXTICR3 &= ~(0xFu << 12);
+	AFIO_EXTICR1 &= ~0xFu;                 /* EXTI0 = PA0 */
+	AFIO_EXTICR3 &= ~(0xFu << 12);         /* EXTI11 = PA11 */
 	EXTI_PR = EXTI0 | EXTI11 | EXTI17;
 	EXTI_RTSR = (EXTI_RTSR | EXTI0 | EXTI17) & ~EXTI11;
 	EXTI_FTSR = (EXTI_FTSR | EXTI11) & ~(EXTI0 | EXTI17);
-	EXTI_IMR |= EXTI0 | EXTI11 | EXTI17;
 	RTC_CRH |= RTC_CRH_ALRIE;
 	nvic_enable_irq(NVIC_EXTI0_IRQ);
 	nvic_enable_irq(NVIC_EXTI15_10_IRQ);
 	nvic_enable_irq(NVIC_RTC_ALARM_IRQ);
-	STK_CSR &= ~STK_CSR_ENABLE;
+	stop_clocks();
 	woke_pin = 0;
-	while (!woke_pin) {
+	uint8_t src = WAKE_RTC;
+	for (;;) {
+		EXTI_PR = EXTI11;
+		EXTI_IMR |= EXTI0 | EXTI11 | EXTI17;
+		uint32_t t0 = rtc_cnt();
 		rtc_alarm_in(80);
 		PWR_CR = (PWR_CR & ~PWR_CR_PDDS) | PWR_CR_LPDS | PWR_CR_CWUF;
 		SCB_SCR |= SCB_SCR_SLEEPDEEP;
 		__asm__ volatile("wfi");
 		SCB_SCR &= ~SCB_SCR_SLEEPDEEP;
 		plat_iwdg_feed();
+		wake_clocks(t0);
+		app_wake_begin(plat_ms);
+		if (woke_pin) { src = woke_src; break; }
+		/* RTC alarm: listen for traffic (EXTI11 off so the edges do not count as an edge wake) */
+		EXTI_IMR &= ~EXTI11;
+		uint32_t f0 = app.can.frames, tl = plat_ms;
+		while (plat_ms - tl < 150 && app.can.frames == f0 && !woke_pin) __asm__ volatile("wfi");
+		if (app.can.frames != f0) { src = WAKE_RTC; break; }
+		if (woke_pin) { src = woke_src; break; }
+		stop_clocks();
 	}
-	/* back up: clocks (STOP leaves HSI as SYSCLK), tick, IWDG 1 s, ADC, CAN, BLE */
+	/* awake: IWDG 1 s, ADC, BLE */
 	EXTI_IMR &= ~(EXTI0 | EXTI11 | EXTI17);
 	RTC_CRH &= ~RTC_CRH_ALRIE;
-	clock_24mhz();
-	plat_ms += (rtc_cnt() - t0) * 100u;
-	plat_systick_1ms();
 	plat_iwdg_timeout(0);
-	CAN_MCR(CAN1) &= ~CAN_MCR_SLEEP;
 	adc_init();
 	hw_ble_power(1);
-	app_woke(plat_ms);
+	app_woke(plat_ms, src);
 }
 
 /* ------------------------------------------------------------------ main */

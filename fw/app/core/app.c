@@ -295,7 +295,13 @@ static int handle(uint8_t t, const uint8_t *p, size_t n, uint8_t *r, uint8_t *rt
 			wr16(e + 3, (uint16_t)(s->csum_fail > 0xFFFF ? 0xFFFF : s->csum_fail));
 			wr16(e + 5, (uint16_t)(s->ctr_fail > 0xFFFF ? 0xFFFF : s->ctr_fail));
 		}
-		return 17 + 7 * app.doors.n;
+		/* extension (2026-12-19): sleep/wake and bus-loss counters, stale episodes per rule */
+		uint8_t *x = r + 17 + 7 * app.doors.n;
+		uint32_t longest = app.longest_silent_ms;
+		if (!app.can_alive && app.now - app.silent_t0 > longest) longest = app.now - app.silent_t0;
+		wr32(x, app.wakes); wr32(x + 4, app.sleeps); wr32(x + 8, app.silent_eps); wr32(x + 12, longest);
+		for (int i = 0; i < app.doors.n; i++) x[16 + i] = app.stale_eps[i];
+		return 17 + 7 * app.doors.n + 16 + app.doors.n;
 	}
 	case T_CAN_CENSUS:
 		if (n != 1) break;
@@ -369,6 +375,12 @@ void app_init(const struct app_boot *b, uint32_t now)
 	struct motor_cfg mc;
 	cfg_to_motor(app.cfg, &mc);
 	motor_init(&app.motor, &mc);
+	/* door memory across a reset (handoff block; zeroed by the bootloader after a power-on reset) */
+	struct handoff *h = hw_handoff();
+	if (h->magic == HOFF_MAGIC && b->reset_reason != RR_POWER) {
+		motor_restore(&app.motor, 0, h->last_state_l, h->last_door_l);
+		motor_restore(&app.motor, 1, h->last_state_r, h->last_door_r);
+	}
 	doors_default(&app.doors);
 	canmon_init(&app.can);
 	apply_cfg();
@@ -381,6 +393,9 @@ void app_init(const struct app_boot *b, uint32_t now)
 	fl_allow_flag(flag);
 	app.confirmed = rd16(hal_flash_ptr(flag)) == 0x0000;
 	queue_ev(EV_BOOT, b->running_slot, b->reset_reason, b->fw_version);
+	app_wake_begin(now);
+	app.wake_src = WAKE_RESET;
+	app.wake_pending = 1;
 	/* rollback: the other slot is newer, was tried and marked bad; log it once */
 	struct slot_info me, other;
 	slot_read(b->running_slot, &me);
@@ -422,6 +437,15 @@ void app_can_frame(uint32_t now, uint16_t id, uint8_t dlc, const uint8_t *d)
 {
 	canmon_frame(&app.can, now, id, dlc, d);
 	doors_feed(&app.doors, now, id, d, dlc);
+	if (app.wake_armed) {
+		if (app.wake_frame_dt == 0xFFFFFFFFu) app.wake_frame_dt = now - app.t_wake;
+		for (int i = 0; i < app.doors.n; i++)
+			if (doors_rule_val(&app.doors, now, i) != DOOR_INVALID) {
+				app.wake_valid_dt = now - app.t_wake;
+				app.wake_armed = 0;
+				break;
+			}
+	}
 	const struct speed_rule *s = &app.speed;
 	if (s->enabled && id == s->id && dlc >= s->byte + s->len) {
 		uint32_t raw = s->len == 2 ? (s->big_endian ? (uint32_t)(d[s->byte] << 8 | d[s->byte + 1])
@@ -447,13 +471,71 @@ void app_rx(const uint8_t *b, size_t n)
 	}
 }
 
+static void freeze(uint8_t reason)
+{
+	uint32_t k = hw_irq_save();
+	int took = canmon_freeze(&app.can, reason, app.now);
+	uint16_t before = app.can.snap_count;
+	hw_irq_restore(k);
+	if (took) queue_ev(EV_SNAPSHOT, 0, reason, before);
+}
+
+static int board_out(void)
+{
+	for (int s = 0; s < 2; s++) {
+		uint8_t st = app.motor.s[s].st;
+		if (st == M_DEPLOYED || st == M_DEPLOYING) return 1;
+	}
+	return 0;
+}
+
+/* last accepted raw door byte of rules 0..3, one per byte (CAN_SILENT b) */
+static uint32_t raw_bytes(void)
+{
+	uint32_t v = 0;
+	for (int i = 0; i < 4 && i < app.doors.n; i++) v |= (uint32_t)app.doors.st[i].raw << (8 * i);
+	return v;
+}
+
+static uint32_t sat16(uint32_t v) { return v > 0xFFFF ? 0xFFFF : v; }
+
+static void emit_wake(void)
+{
+	uint32_t f = app.wake_frame_dt, v = app.wake_armed ? 0xFFFFFFFFu : app.wake_valid_dt;
+	app.wake_armed = 0;
+	queue_ev(EV_WAKE, 0, app.wake_src, sat16(v) << 16 | sat16(f));
+	app.wake_pending = 0;
+}
+
 static void detect_events(void)
 {
+	uint32_t now = app.now;
 	for (int i = 0; i < app.doors.n && i < DOOR_MAX_RULES; i++) {
-		uint8_t v = doors_rule_val(&app.doors, app.now, i);
+		uint8_t v = doors_rule_val(&app.doors, now, i);
+		uint8_t raw = app.doors.st[i].raw;
 		if (v != app.prev_door[i]) {
 			if (v != DOOR_INVALID) queue_ev(EV_DOOR, (uint8_t)i, v, 0);
+			if (v == DOOR_INVALID && app.prev_door[i] != DOOR_INVALID) {
+				app.stale_since[i] = now ? now : 1;
+				if (board_out()) freeze(SNAP_R_STALE_DEPLOYED);
+			}
 			app.prev_door[i] = v;
+		}
+		if (v != DOOR_INVALID) {
+			if (app.stale_logged[i]) queue_ev(EV_RULE_STALE, (uint8_t)i, 0, (uint32_t)v | (uint32_t)raw << 8);
+			app.stale_logged[i] = 0;
+			app.stale_since[i] = 0;
+			app.last_val[i] = v;
+		} else if (app.stale_since[i] && !app.stale_logged[i] &&
+			   now - app.stale_since[i] >= (uint32_t)app.motor.cfg.silent_ms + 100u) {
+			/* stale while the rest of the bus is alive; a whole-bus loss is CAN_SILENT instead */
+			if (app.can_alive) {
+				queue_ev(EV_RULE_STALE, (uint8_t)i, 1, (uint32_t)app.last_val[i] | (uint32_t)raw << 8);
+				app.stale_logged[i] = 1;
+				if (app.stale_eps[i] < 0xFF) app.stale_eps[i]++;
+			} else {
+				app.stale_since[i] = 0;
+			}
 		}
 	}
 	for (int s = 0; s < 2; s++) {
@@ -462,8 +544,13 @@ static void detect_events(void)
 		if (coil != app.prev_coil[s]) {
 			if (app.prev_coil[s] != COIL_OFF)
 				queue_ev(EV_MOVE_END, (uint8_t)s, sc->last_end,
-					 (uint32_t)sc->peak << 16 | ((app.now - app.move_t0[s]) & 0xFFFF));
-			if (coil != COIL_OFF) { app.move_t0[s] = app.now; queue_ev(EV_MOVE_START, (uint8_t)s, coil, 0); }
+					 (uint32_t)sc->peak << 16 | ((now - app.move_t0[s]) & 0xFFFF));
+			if (coil != COIL_OFF) {
+				app.move_t0[s] = now;
+				queue_ev(EV_MOVE_START, (uint8_t)s, coil, sc->cause);
+				if (sc->cause == CAUSE_SILENT) freeze(SNAP_R_SILENT_MOVE);
+				if (coil == COIL_RETRACT && app.wakes && now - app.t_wake < 10000) freeze(SNAP_R_WAKE_RETRACT);
+			}
 			app.prev_coil[s] = coil;
 		}
 		if (sc->fault != app.prev_fault[s]) {
@@ -472,9 +559,22 @@ static void detect_events(void)
 		}
 	}
 	if (app.can_alive != app.prev_can_alive) {
-		queue_ev(EV_CAN_SILENT, 0, app.can_alive ? 0 : 1, 0);
+		queue_ev(EV_CAN_SILENT, 0, app.can_alive ? 0 : 1, raw_bytes());
+		if (!app.can_alive) {
+			app.silent_eps++;
+			app.silent_t0 = app.can.frames ? app.can.last_ms : app.t_boot;
+		} else if (now - app.silent_t0 > app.longest_silent_ms) {
+			app.longest_silent_ms = now - app.silent_t0;
+		}
 		app.prev_can_alive = app.can_alive;
 	}
+	/* checksum / counter failure burst: 5 or more within a second */
+	uint32_t fails = 0;
+	for (int i = 0; i < app.doors.n; i++) fails += app.doors.st[i].csum_fail + app.doors.st[i].ctr_fail;
+	if (now - app.fail_win_t >= 1000) { app.fail_win_t = now; app.fail_win_base = fails; }
+	else if (fails - app.fail_win_base >= 5) { freeze(SNAP_R_CHECK_BURST); app.fail_win_base = fails; }
+	/* WAKE record, once the latency to the first valid door frame is known (or saturated) */
+	if (app.wake_pending && (!app.wake_armed || now - app.t_wake > 0xFFFF)) emit_wake();
 }
 
 /* Motor inputs for the 1 kHz tick: doors per side, CAN health, inhibit, speed rule. Called every 10 ms and
@@ -529,7 +629,7 @@ static void poll10(void)
 int app_sleep_ok(void)
 {
 	if (app.options & CFG_OPT_NO_SLEEP) return 0;
-	if (no_12v()) return 0;            /* bench (3.3 V debug supply): stay reachable */
+	if (no_12v() && !(app.options & CFG_OPT_BENCH_SLEEP)) return 0;   /* bench (3.3 V debug supply): stay reachable */
 	if (!app.confirmed || sess_authed(&app.sess) || relays_on() || app.pend_cmd[0] || app.pend_cmd[1]) return 0;
 	if (app.evq_n || app.action != ACT_NONE || app.pulse_until) return 0;
 	uint32_t last = app.sleep_timer_base;
@@ -543,11 +643,22 @@ int app_sleep_ok(void)
 	return 1;
 }
 
-void app_woke(uint32_t now)
+void app_wake_begin(uint32_t now)
+{
+	app.t_wake = now;
+	app.wake_frame_dt = app.wake_valid_dt = 0xFFFFFFFFu;
+	app.wake_armed = 1;
+}
+
+void app_woke(uint32_t now, uint8_t src)
 {
 	app.now = now;
 	app.sleep_timer_base = now;
-	app.sleeps++;
+	app.wakes++;
+	app.wake_src = src;
+	app.wake_pending = 1;
+	app.sleep_logged = 0;
+	if (!app.can_alive) app.silent_t0 = now;    /* time asleep is not a silent episode */
 }
 
 void app_poll(uint32_t now)
@@ -582,6 +693,8 @@ void app_poll(uint32_t now)
 	}
 	h->last_state_l = app.motor.s[0].st;
 	h->last_state_r = app.motor.s[1].st;
+	h->last_door_l = app.motor.s[0].last_door;
+	h->last_door_r = app.motor.s[1].last_door;
 	if (!app.confirmed && now - app.t_boot >= APP_UNCONFIRMED_REBOOT_MS && app.action == ACT_NONE) {
 		app.action = ACT_REBOOT;
 		app.action_at = now;
@@ -591,5 +704,15 @@ void app_poll(uint32_t now)
 		if (app.action == ACT_DFU) h->request = 1;
 		hw_reset();
 	}
-	if (app_sleep_ok()) hw_sleep();   /* returns after a wake; the platform calls app_woke() */
+	/* sleep: first log SLEEP (a = 1 bus idle, b = ms since the last frame), sleep once it is written */
+	if (app_sleep_ok()) {
+		if (!app.sleep_logged) {
+			if (app.wake_pending) emit_wake();   /* no valid door frame since the wake: saturated */
+			app.sleep_logged = 1;
+			app.sleeps++;
+			queue_ev(EV_SLEEP, 0, 1, app.can.frames ? now - app.can.last_ms : now - app.t_boot);
+		} else {
+			hw_sleep();   /* returns after a wake; the platform calls app_wake_begin() and app_woke() */
+		}
+	}
 }

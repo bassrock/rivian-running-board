@@ -41,8 +41,10 @@ static void test_config(const char *tools_cfg)
 	wr16(b + 10, 3600); cfg_seal(b);
 	CHECK_EQ(cfg_check(b), CFG_BAD_RANGE);
 	cfg_defaults(b, MODE_AUTO);
-	b[CO_OPTIONS] = 2; cfg_seal(b);
+	b[CO_OPTIONS] = 4; cfg_seal(b);
 	CHECK_EQ(cfg_check(b), CFG_BAD_RANGE);
+	b[CO_OPTIONS] = 3; cfg_seal(b);
+	CHECK_EQ(cfg_check(b), CFG_OK);
 	cfg_defaults(b, MODE_AUTO);
 	b[CO_OPTIONS] = 1; cfg_seal(b);
 	CHECK_EQ(cfg_check(b), CFG_OK);
@@ -58,7 +60,13 @@ static void test_config(const char *tools_cfg)
 	cfg_to_motor(b, &mc);
 	CHECK_EQ(mc.auto_enabled, 0);
 	CHECK_EQ(mc.retract_delay_ms, 700);
-	CHECK_EQ(mc.silent_open_retract_ms, 300000);
+	CHECK_EQ(mc.silent_open_retract_ms, 1800000);
+	cfg_defaults(b, MODE_AUTO);
+	wr16(b + 26, 0); cfg_seal(b); CHECK_EQ(cfg_check(b), CFG_OK);            /* 0 = never */
+	wr16(b + 26, 299); cfg_seal(b); CHECK_EQ(cfg_check(b), CFG_BAD_RANGE);
+	wr16(b + 26, 7200); cfg_seal(b); CHECK_EQ(cfg_check(b), CFG_OK);
+	wr16(b + 26, 7201); cfg_seal(b); CHECK_EQ(cfg_check(b), CFG_BAD_RANGE);
+	cfg_defaults(b, MODE_MANUAL); wr16(b + 30, 700); cfg_seal(b);
 	struct doors d, dd;
 	memset(&d, 0, sizeof d);
 	cfg_to_doors(b, &d);
@@ -517,7 +525,7 @@ static void test_app(void)
 	CHECK(cl.r_payload[5] & 1);
 	CHECK(rd16(cl.r_payload + 42) >= 15);    /* ~20 fps */
 	CHECK(req(T_BUS_HEALTH, NULL, 0));
-	CHECK_EQ(cl.r_len, 17 + 7 * 4);
+	CHECK_EQ(cl.r_len, 17 + 7 * 4 + 16 + 4);
 	CHECK_EQ(cl.r_payload[16], 4);
 	CHECK_EQ(cl.r_payload[17 + 7 + 2], DOOR_OPEN);   /* FR */
 	CHECK(req(T_CAN_CENSUS, (uint8_t[]){ 0 }, 1));
@@ -610,7 +618,8 @@ static void test_app(void)
 	run(700);
 	CHECK(hwh.sleep_req);
 	hwh.sleep_req = 0;
-	app_woke(now);
+	app_wake_begin(now);
+	app_woke(now, WAKE_PA0);
 	run(1000);
 	CHECK(!hwh.sleep_req);
 	/* options bit0 = no sleep */
@@ -657,6 +666,137 @@ static void test_app(void)
 	CHECK(app.prov == NULL);
 	doors_for(500, 1, 1);
 	CHECK_EQ(hwh.relay_hist, 0);
+}
+
+/* find the newest log record of a type with seq >= from; 1 if found */
+static int find_ev(uint32_t from, uint8_t type, struct ev_rec *out)
+{
+	struct ev_rec r[7];
+	int found = 0;
+	for (uint32_t s = from;;) {
+		int n = ev_read(s, 7, r);
+		if (n <= 0) break;
+		for (int i = 0; i < n; i++) if (r[i].type == type) { *out = r[i]; found = 1; }
+		s = r[n - 1].seq + 1;
+	}
+	return found;
+}
+
+static void other_frame(void)
+{
+	uint8_t d[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+	app_can_frame(now, 0x123, 8, d);
+}
+
+/* Sleep -> door opens -> CAN edge wake -> deploy within 300 ms of the first valid frame; the black box
+ * (WAKE/SLEEP/RULE_STALE/SNAPSHOT records, BUS_HEALTH counters, frozen snapshot) and door memory across a reset. */
+static void test_wake_blackbox(void)
+{
+	fresh_flash();
+	now = 1000;
+	make_prov(TKEY, 1);
+	uint8_t img[30000];
+	uint32_t sz = make_image(img, 0, 20000, 0x000100, 1);
+	install_direct(0, img, sz, 1, 1);
+	app_boot(0, RR_POWER, 0);
+	uint8_t b[256];
+	cfg_defaults(b, MODE_AUTO);
+	CHECK_EQ(cfgs_write(b), FL_OK);
+	app_boot(0, RR_POWER, 0);
+	CHECK_EQ(app.mode, MODE_AUTO);
+	adc[1] = 2520;                                   /* 12.6 V: sleep allowed */
+	uint32_t head0 = ev_head();
+	struct ev_rec e;
+	/* boot: both doors closed -> first reading retracts both (boot recovery) */
+	doors_for(3200, 2, 2);
+	CHECK_EQ(app.motor.s[0].st, M_RETRACTED);
+	CHECK_EQ(app.motor.s[1].st, M_RETRACTED);
+	CHECK(find_ev(head0, EV_MOVE_START, &e) && e.b == CAUSE_BOOT);
+	CHECK(find_ev(head0, EV_WAKE, &e) && e.a == WAKE_RESET && (e.b >> 16) <= 60 && (e.b & 0xFFFF) == 0);
+	/* black box rolling from boot */
+	login();
+	CHECK(req(T_CAN_SNAPSHOT, (uint8_t[]){ 1 }, 1));
+	CHECK_EQ(cl.r_len, 10);
+	CHECK_EQ(cl.r_payload[0], 3);                    /* rolling */
+	CHECK(rd16(cl.r_payload + 1) >= 60);
+	/* a rule stale while the bus is alive: RULE_STALE after silent_ms, not CAN_SILENT */
+	uint32_t h1 = ev_head();
+	for (int t = 0; t < 3000; t += 50) { other_frame(); run(50); }
+	CHECK(app.can_alive);
+	CHECK(find_ev(h1, EV_RULE_STALE, &e) && e.a == 1 && (e.b & 0xFF) == DOOR_CLOSED && (e.b >> 8) == 0xAA);
+	CHECK_EQ(app.stale_eps[0], 1);
+	doors_for(300, 2, 2);
+	CHECK(find_ev(h1, EV_RULE_STALE, &e) && e.a == 0);
+	CHECK(!find_ev(h1, EV_CAN_SILENT, &e));
+	CHECK(!find_ev(h1, EV_SNAPSHOT, &e));           /* boards in: no freeze */
+	/* bus quiet, session gone -> SLEEP record, then STOP */
+	uint32_t h2 = ev_head();
+	uint32_t t_last = now;
+	for (int k = 0; k < 120000 && !hwh.sleep_req; k++) run(1);
+	CHECK(hwh.sleep_req);
+	CHECK(now - t_last >= APP_SLEEP_IDLE_MS && !sess_authed(&app.sess));
+	CHECK(find_ev(h2, EV_CAN_SILENT, &e) && e.a == 1 && (e.b & 0xFF) == 0xAA);
+	CHECK(find_ev(h2, EV_SLEEP, &e) && e.a == 1);
+	CHECK_EQ(app.evq_n, 0);                           /* SLEEP written before STOP */
+	/* asleep 10 min; the driver opens the door; the first edge wakes the MCU (that frame is lost) */
+	now += 600000;
+	hwh.sleep_req = 0;
+	app_wake_begin(now);
+	app_woke(now, WAKE_CAN);
+	run(8);                                          /* CAN resync, first full frame 8 ms after the edge */
+	uint32_t t_first = now;
+	int deployed_at = -1;
+	for (int t = 0; t < 1000 && deployed_at < 0; t += 1) {
+		if (t % 100 == 0) door_frame(1, 2, 2, 2);  /* 10 Hz */
+		run(1);
+		if (app.motor.s[0].coil == COIL_DEPLOY) deployed_at = (int)(now - t_first);
+	}
+	CHECK(deployed_at >= 0 && deployed_at <= 300);
+	printf("wake: deploy %d ms after the first valid frame\n", deployed_at);
+	/* deployed; the door frames stop (rat-chewed wire): freeze the black box, stay out (door last open) */
+	for (int t = 0; t < 3000; t += 100) { door_frame(1, 2, 2, 2); run(100); }
+	CHECK_EQ(app.motor.s[0].st, M_DEPLOYED);
+	/* (records are written once the relays are off) */
+	if (getenv("EVDUMP")) { struct ev_rec rr[7]; for (uint32_t q = h2; ; ) { int n = ev_read(q, 7, rr); if (n <= 0) break;
+		for (int i = 0; i < n; i++) printf("ev %u t%u type %u side %u a %u b %08x\n", rr[i].seq, rr[i].time_s, rr[i].type, rr[i].side, rr[i].a, rr[i].b);
+		q = rr[n - 1].seq + 1; } }
+	CHECK(find_ev(h2, EV_WAKE, &e) && e.a == WAKE_CAN && (e.b & 0xFFFF) == 8 && (e.b >> 16) >= 100 && (e.b >> 16) <= 120);
+	CHECK(find_ev(h2, EV_MOVE_START, &e) && e.side == 0 && e.a == COIL_DEPLOY && e.b == CAUSE_DOOR);
+	uint32_t h3 = ev_head();
+	run(400000);
+	CHECK_EQ(app.motor.s[0].st, M_DEPLOYED);          /* past the stock 5 min: still out */
+	CHECK_EQ(app.motor.s[0].runs, 2);
+	CHECK(find_ev(h3, EV_SNAPSHOT, &e) && e.a == SNAP_R_STALE_DEPLOYED);
+	login();
+	CHECK(req(T_CAN_SNAPSHOT, (uint8_t[]){ 1 }, 1));
+	CHECK_EQ(cl.r_payload[0], 2);                    /* frozen */
+	CHECK_EQ(cl.r_payload[3], SNAP_R_STALE_DEPLOYED);
+	uint16_t cnt = rd16(cl.r_payload + 1), ti = rd16(cl.r_payload + 4);
+	CHECK(cnt > 0 && ti == cnt);                     /* bus dead after the trigger: no post frames */
+	CHECK(req(T_CAN_SNAPSHOT, (uint8_t[]){ 2, (uint8_t)(cnt - 1), (uint8_t)((cnt - 1) >> 8), 1 }, 4));
+	CHECK_EQ(cl.r_payload[2], 1);
+	CHECK_EQ(rd16(cl.r_payload + 3 + 4), 0x245);
+	CHECK(req(T_BUS_HEALTH, NULL, 0));
+	const uint8_t *x = cl.r_payload + 17 + 7 * 4;
+	CHECK_EQ(rd32(x), 1);                            /* wakes */
+	CHECK_EQ(rd32(x + 4), 1);                        /* sleeps */
+	CHECK(rd32(x + 8) >= 2);                         /* silent episodes */
+	CHECK(rd32(x + 12) >= 400000);                   /* the current one */
+	CHECK_EQ(x[16], 1);                              /* rule 0 stale episodes */
+	/* reset while deployed: the side is restored, the same door reading is no event */
+	hwh.handoff.magic = HOFF_MAGIC;                  /* the bootloader's part */
+	app_boot(0, RR_PIN, 0);
+	CHECK_EQ(app.motor.s[0].st, M_DEPLOYED);
+	CHECK_EQ(app.motor.s[0].last_door, DOOR_OPEN);
+	doors_for(3000, 1, 2);
+	CHECK_EQ(app.motor.s[0].runs, 0);
+	CHECK_EQ(app.motor.s[0].coil, COIL_OFF);
+	doors_for(3000, 2, 2);                           /* closes: normal retract */
+	CHECK_EQ(app.motor.s[0].runs, 1);
+	/* a power-on reset forgets: first reading acts */
+	app_boot(0, RR_POWER, 0);
+	CHECK_EQ(app.motor.s[0].st, M_UNKNOWN);
+	adc[1] = 5;
 }
 
 /* Rollback is logged once: B newer but bad, running A. */
@@ -731,6 +871,7 @@ int main(int argc, char **argv)
 	test_evlog();
 	test_evlog_sweep();
 	test_app();
+	test_wake_blackbox();
 	test_rollback_event();
 	test_confirm_cut();
 	T_END("test_app");

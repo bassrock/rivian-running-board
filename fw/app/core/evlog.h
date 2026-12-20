@@ -12,7 +12,9 @@
 
 #define EV_PER_PAGE 62
 enum ev_type { EV_BOOT = 1, EV_DOOR = 2, EV_MOVE_START = 3, EV_MOVE_END = 4, EV_FAULT = 5, EV_CAN_SILENT = 6,
-	       EV_MODE = 7, EV_CFG = 8, EV_OTA = 9 };
+	       EV_MODE = 7, EV_CFG = 8, EV_OTA = 9, EV_SLEEP = 10, EV_WAKE = 11, EV_RULE_STALE = 12, EV_SNAPSHOT = 13 };
+enum wake_src { WAKE_PA0 = 0, WAKE_RTC = 1, WAKE_RESET = 2, WAKE_CAN = 3 };
+enum snap_reason { SNAP_R_SILENT_MOVE = 1, SNAP_R_STALE_DEPLOYED = 2, SNAP_R_CHECK_BURST = 3, SNAP_R_WAKE_RETRACT = 4 };
 
 struct ev_rec { uint32_t time_s, seq; uint8_t type, side; uint16_t a; uint32_t b; };
 struct ev_counters { uint32_t boots, runs[2], timeouts[2]; };

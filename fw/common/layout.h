@@ -72,8 +72,9 @@ struct __attribute__((packed)) install_rec {
 struct __attribute__((packed)) handoff {
 	uint32_t magic;
 	uint8_t request, wdt_resets, flags, reset_reason;
-	uint8_t last_state_l, last_state_r;
-	uint8_t reserved[6];
+	uint8_t last_state_l, last_state_r;   /* motor state per side (app), restored after a reset */
+	uint8_t last_door_l, last_door_r;     /* last valid door value per side the state goes with */
+	uint8_t reserved[4];
 };
 _Static_assert(sizeof(struct handoff) == 16, "handoff");
 

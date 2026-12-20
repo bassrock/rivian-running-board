@@ -26,9 +26,13 @@ struct canmon {
 	/* snapshot */
 	struct snap_ent snap[SNAP_N];
 	uint16_t snap_w, snap_count, snap_post, snap_trig_pos;
-	uint8_t snap_state;      /* 0 idle, 1 armed (waiting for trigger), 2 done; 3 = capturing post-trigger */
+	uint8_t snap_state;      /* 0 idle, 1 armed (waiting for trigger), 2 done, 3 capturing post-trigger,
+	                          * 4 rolling (automatic black box, pre-trigger) */
 	uint16_t snap_trigger;
 	uint8_t snap_pre;
+	uint8_t snap_auto, snap_reason;   /* capture started by canmon_freeze(), with this reason */
+	uint16_t snap_post_n;             /* frames captured after the trigger */
+	uint32_t snap_trig_t;
 	/* health */
 	uint32_t frames, last_ms, fps_frames, fps_t0;
 	uint16_t fps;
@@ -46,5 +50,11 @@ int canmon_subscribe(struct canmon *c, const uint8_t *p, size_t n, uint32_t now)
 void canmon_unsubscribe(struct canmon *c);
 /* Build one 0xC2 payload (<= 136 B) if records are queued and the token bucket allows. Returns length or 0. */
 int canmon_records(struct canmon *c, uint32_t now, uint8_t *out);
+/* Black box: freeze the rolling ring on an anomaly (keeps SNAP_AUTO_POST frames after it, or stops after
+ * SNAP_AUTO_POST_MS). Only from the rolling state: a frozen or manual capture is never overwritten.
+ * Returns 1 if the trigger took. Main loop; call with the CAN interrupt masked. */
+#define SNAP_AUTO_POST 64
+#define SNAP_AUTO_POST_MS 2000u
+int canmon_freeze(struct canmon *c, uint8_t reason, uint32_t now);
 /* CAN_SNAPSHOT; returns response length or -1 bad arg */
 int canmon_snapshot(struct canmon *c, const uint8_t *p, size_t n, uint8_t *out, uint32_t now);

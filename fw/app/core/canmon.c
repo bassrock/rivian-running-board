@@ -4,7 +4,7 @@
 
 #define LINK_BPS_HALF 300u    /* bytes/s for the subscription stream: about half the BLE link */
 
-void canmon_init(struct canmon *c) { memset(c, 0, sizeof *c); }
+void canmon_init(struct canmon *c) { memset(c, 0, sizeof *c); c->snap_state = 4; }
 
 static void q_put(struct canmon *c, const uint8_t *b, uint16_t n)
 {
@@ -62,7 +62,7 @@ void canmon_frame(struct canmon *c, uint32_t now, uint16_t id, uint8_t dlc, cons
 		s->last_sent = now;
 	}
 	/* snapshot ring */
-	if (c->snap_state == 1 || c->snap_state == 3) {
+	if (c->snap_state == 1 || c->snap_state == 3 || c->snap_state == 4) {
 		struct snap_ent *e = &c->snap[c->snap_w];
 		e->t = now; e->id = id; e->dlc = dlc;
 		memset(e->data, 0, 8);
@@ -73,16 +73,31 @@ void canmon_frame(struct canmon *c, uint32_t now, uint16_t id, uint8_t dlc, cons
 		if (c->snap_state == 1 && id == c->snap_trigger) {
 			c->snap_state = 3;
 			c->snap_trig_pos = pos;
+			c->snap_trig_t = now;
 			c->snap_post = (uint16_t)(SNAP_N - c->snap_pre - 1);
 		} else if (c->snap_state == 3) {
 			if (c->snap_post) c->snap_post--;
+			c->snap_post_n++;
 		}
 		if (c->snap_state == 3 && !c->snap_post) c->snap_state = 2;
 	}
 }
 
+int canmon_freeze(struct canmon *c, uint8_t reason, uint32_t now)
+{
+	if (c->snap_state != 4) return 0;
+	c->snap_state = 3;
+	c->snap_auto = 1;
+	c->snap_reason = reason;
+	c->snap_post = SNAP_AUTO_POST;
+	c->snap_post_n = 0;
+	c->snap_trig_t = now;
+	return 1;
+}
+
 void canmon_tick(struct canmon *c, uint32_t now)
 {
+	if (c->snap_state == 3 && c->snap_auto && now - c->snap_trig_t >= SNAP_AUTO_POST_MS) c->snap_state = 2;
 	if (now - c->fps_t0 >= 1000) {
 		c->fps = (uint16_t)(c->fps_frames > 0xFFFF ? 0xFFFF : c->fps_frames);
 		c->fps_frames = 0;
@@ -152,12 +167,12 @@ int canmon_records(struct canmon *c, uint32_t now, uint8_t *out)
 
 int canmon_snapshot(struct canmon *c, const uint8_t *p, size_t n, uint8_t *o, uint32_t now)
 {
-	(void)now;
 	if (n < 1) return -1;
 	if (p[0] == 0) {
 		if (n != 4) return -1;
 		c->snap_state = 0;
 		c->snap_w = 0; c->snap_count = 0;
+		c->snap_auto = 0; c->snap_reason = 0; c->snap_post_n = 0; c->snap_trig_t = now;
 		c->snap_trigger = rd16(p + 1);
 		c->snap_pre = p[3];
 		if (c->snap_trigger == 0xFFFF) {
@@ -171,11 +186,16 @@ int canmon_snapshot(struct canmon *c, const uint8_t *p, size_t n, uint8_t *o, ui
 		}
 	} else if (p[0] == 1) {
 		if (n != 1) return -1;
+	} else if (p[0] == 3) {
+		/* clear: back to the rolling black box */
+		if (n != 1) return -1;
+		c->snap_w = 0; c->snap_count = 0; c->snap_auto = 0; c->snap_reason = 0; c->snap_post_n = 0;
+		c->snap_state = 4;
 	} else if (p[0] == 2) {
 		if (n != 4 || p[3] > 8) return -1;
 		uint16_t idx = rd16(p + 1);
 		uint8_t max = p[3], k = 0;
-		uint16_t total = c->snap_state == 2 || c->snap_state == 3 ? c->snap_count : 0;
+		uint16_t total = c->snap_state >= 2 ? c->snap_count : 0;
 		/* chronological order: the oldest frame is at snap_w when the ring wrapped, else at 0 */
 		uint16_t first = c->snap_count == SNAP_N ? c->snap_w : 0;
 		wr16(o, idx);
@@ -189,8 +209,18 @@ int canmon_snapshot(struct canmon *c, const uint8_t *p, size_t n, uint8_t *o, ui
 	} else {
 		return -1;
 	}
-	o[0] = c->snap_state == 3 ? 1 : c->snap_state;
-	uint16_t cnt = c->snap_count;
-	wr16(o + 1, cnt);
-	return 3;
+	/* wire state: 0 idle, 1 armed, 2 done, 3 rolling, 4 freezing (automatic trigger, post frames) */
+	uint8_t st = c->snap_state;
+	o[0] = st == 3 ? (c->snap_auto ? 4 : 1) : st == 4 ? 3 : st;
+	wr16(o + 1, c->snap_count);
+	o[3] = c->snap_auto ? c->snap_reason : 0;
+	/* chronological index of the first frame at/after the trigger (manual: the trigger frame) */
+	uint16_t ti = 0;
+	if (st == 2 || st == 3) {
+		uint16_t after = (uint16_t)(c->snap_post_n + (c->snap_auto ? 0 : 1));
+		ti = c->snap_count >= after ? (uint16_t)(c->snap_count - after) : 0;
+	}
+	wr16(o + 4, ti);
+	wr32(o + 6, st == 2 || st == 3 ? now - c->snap_trig_t : 0);
+	return 10;
 }

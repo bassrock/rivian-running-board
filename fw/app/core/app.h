@@ -62,7 +62,17 @@ struct app {
 	uint8_t evq_n;
 	uint32_t ev_dropped;
 	uint32_t flash_errors;
-	uint32_t sleeps;
+	/* diagnostics (black box): BUS_HEALTH extension, PROTOCOL_V2.md section 6 */
+	uint32_t sleeps, wakes, silent_eps, longest_silent_ms, silent_t0;
+	uint8_t stale_eps[DOOR_MAX_RULES], stale_logged[DOOR_MAX_RULES], last_val[DOOR_MAX_RULES];
+	uint32_t stale_since[DOOR_MAX_RULES];
+	uint32_t fail_win_t, fail_win_base;
+	uint8_t sleep_logged;
+	/* wake latency: set at every wake from STOP (app_wake_begin), filled by the CAN interrupt */
+	volatile uint8_t wake_armed;
+	volatile uint32_t wake_frame_dt, wake_valid_dt;
+	uint32_t t_wake;
+	uint8_t wake_src, wake_pending;
 };
 extern struct app app;
 
@@ -73,7 +83,8 @@ void app_can_overrun(void);
 void app_rx(const uint8_t *b, size_t n);
 void app_poll(uint32_t now);                                 /* main loop */
 int app_sleep_ok(void);                                      /* all sleep conditions hold */
-void app_woke(uint32_t now);
+void app_wake_begin(uint32_t now);                           /* out of STOP (also for an RTC listen) */
+void app_woke(uint32_t now, uint8_t src);                    /* staying awake; src = enum wake_src */
 int app_flash_ok(void);                                      /* the flash write guard */
 void app_status(uint8_t out[64]);
 /* critical section around the shared motor inputs (platform) */

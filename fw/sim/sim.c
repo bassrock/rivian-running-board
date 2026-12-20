@@ -109,7 +109,7 @@ static int rloop;
 
 static void can_deliver(uint16_t id, uint8_t len, const uint8_t *d)
 {
-	if (sleeping) { logf_("CAN activity: wake"); sleeping = 0; hwh.sleep_req = 0; app_woke(sim_ms); }
+	if (sleeping) { logf_("CAN activity: wake"); sleeping = 0; hwh.sleep_req = 0; app_wake_begin(sim_ms); app_woke(sim_ms, WAKE_CAN); }
 	if (!in_boot) app_can_frame(sim_ms, id, len, d);
 }
 
@@ -315,7 +315,7 @@ static void ctl_cmd(char *line)
 	} else if (!strcmp(a, "pb0")) { hwh.pb0 = atoi(b) != 0; ctl_reply("ok\n"); }
 	else if (!strcmp(a, "pvd")) { hwh.pvd_low = atoi(b) != 0; ctl_reply("ok\n"); }
 	else if (!strcmp(a, "wake")) {
-		if (sleeping) { sleeping = 0; hwh.sleep_req = 0; app_woke(sim_ms); }
+		if (sleeping) { sleeping = 0; hwh.sleep_req = 0; app_wake_begin(sim_ms); app_woke(sim_ms, WAKE_PA0); }
 		ctl_reply("ok\n");
 	} else if (!strcmp(a, "reset")) { sim_reset(RR_PIN); ctl_reply("ok\n"); }
 	else if (!strcmp(a, "powercut")) { sim_reset(RR_POWER); ctl_reply("ok\n"); }
