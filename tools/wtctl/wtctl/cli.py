@@ -426,6 +426,14 @@ async def cmd_ota(args: argparse.Namespace) -> None:
              f"{p.version_str(fw.slot(fw.running_slot).version)} confirmed")
 
 
+def _print_qr(serial: str, key: bytes, invert: bool = False) -> None:
+    """Pairing QR (wt1:<serial>:<key>) for the phone app, drawn with the bundled encoder."""
+    from . import qrtext
+
+    print(f"{serial}: scan with the Running Boards app (device > Scan QR code)")
+    print(qrtext.render(qrtext.encode(p.qr_payload(serial, key), ec="M"), invert=invert))
+
+
 async def cmd_keys(args: argparse.Namespace) -> None:
     if args.action == "add":
         if args.serial and args.serial.startswith("wt1:") and not args.hexkey:
@@ -437,15 +445,16 @@ async def cmd_keys(args: argparse.Namespace) -> None:
         save_device(args.serial, key, args.address)
         print(f"saved key for {args.serial}")
         if args.qr:
-            try:
-                import qrcode  # type: ignore[import-not-found]
-            except ImportError:
-                raise ClientError("pip install 'wtctl[qr]' for QR output") from None
-            qr = qrcode.QRCode()
-            qr.add_data(p.qr_payload(args.serial, key))
-            qr.print_ascii(invert=True)
+            _print_qr(args.serial, key, args.invert)
     else:
         devs = load_devices()
+        if args.qr:
+            picked = {s: e for s, e in devs.items() if not args.serial or s.lower() == args.serial.lower()}
+            if not picked:
+                raise ClientError(f"no saved key for {args.serial}" if args.serial else "no keys")
+            for s, e in picked.items():
+                _print_qr(s, p.parse_key(e["key"]), args.invert)
+            return
         rows = [{"serial": s, "address": e.get("address") or "", "key": e["key"][:4] + "…" + e["key"][-4:]} for s, e in devs.items()]
         _out(args, rows, "\n".join(f"{r['serial']:<16} {r['address']:<20} {r['key']}" for r in rows) or "no keys")
 
@@ -524,7 +533,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("action", choices=["add", "list"])
     s.add_argument("serial", nargs="?")
     s.add_argument("hexkey", nargs="?")
-    s.add_argument("--qr", action="store_true", help="print the key as a QR code")
+    s.add_argument("--qr", action="store_true", help="print the pairing QR code (with list: all saved keys, or just [serial])")
+    s.add_argument("--invert", action="store_true", help="QR for light-background terminals")
     s.set_defaults(func=cmd_keys)
     return ap
 

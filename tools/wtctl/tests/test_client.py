@@ -255,3 +255,15 @@ async def test_paced_writer_chunks_and_spacing():
     assert [len(b) for _, b in sent] == [20, 20, 20, 5]
     gaps = [b[0] - a[0] for a, b in zip(sent, sent[1:])]
     assert min(gaps) >= 0.009
+
+
+def test_keys_list_qr(monkeypatch, capsys):
+    import argparse
+    import asyncio
+    from wtctl import cli
+
+    monkeypatch.setattr(cli, "load_devices", lambda: {"WTTB01234567890": {"key": "00112233445566778899aabbccddeeff"}})
+    args = argparse.Namespace(action="list", serial=None, hexkey=None, qr=True, invert=False, json=False)
+    asyncio.run(cli.cmd_keys(args))
+    out = capsys.readouterr().out
+    assert "WTTB01234567890" in out and "\u2588" in out
