@@ -94,6 +94,9 @@ wire  = COBS(raw) | 0x00
 | 0x13 | REBOOT | – | `ok:u8` (sent before reset; plain reset with no DFU request, relays off first. In the bootloader it is the same as BOOT) |
 
 `caps` bits: 0 app protocol, 1 DFU, 2 CAN subscribe, 3 CAN snapshot, 4 event log.
+`reset_reason`: 0 unknown, 1 power-on/brown-out, 2 reset pin, 3 software (REBOOT, ENTER_DFU, BOOT, 5-minute
+rule), 4 independent watchdog, 5 window watchdog, 6 low-power; in the app it is the reason of the last reset
+before the bootloader handed over. `boot_count` = number of app boots recorded in the event log (0 in the bootloader).
 FW_INFO `info`: `valid` = install record present and image CRC32 matches; `tries_left` = unburned try flags
 (0..3); `confirmed`/`bad` = 0 or 1; the other fields are 0 when `valid` = 0.
 
@@ -126,8 +129,9 @@ run to the end of the payload).
  0 u32 uptime_s
  4 u8  mode                 (0 auto,1 manual,2 observe,3 disabled)
  5 u8  flags                bit0 can_alive, bit1 inhibit (PB0 low), bit2 PB14, bit3 safe_mode,
-                            bit4 image_unconfirmed, bit5 speed_valid, bit6 session_auth
- 6 u8  doors                FL<<6 | FR<<4 | RL<<2 | RR (2-bit: 0 invalid, 1 open, 2 closed)
+                            bit4 image_unconfirmed, bit5 speed_valid, bit6 session_auth,
+                            bit7 no_12v (supply < 1.0 V: board fed from the 3.3 V debug header, see section 7)
+ 6 u8  doors                FL<<6 | FR<<4 | RL<<2 | RR (2-bit: 0 invalid, 1 open, 2 closed) = config rules 0..3
  7 u8  state_l              motor state: 0 UNKNOWN,1 DEPLOYING,2 DEPLOYED,3 RETRACTING,4 RETRACTED,5 FAULT
  8 u8  state_r
  9 u8  fault_l              0 none, 1 weld, 2 rate
@@ -221,7 +225,7 @@ The CRC is computed by whoever builds the blob (client for CFG_COMMIT 0, device 
                     ctr_byte:u8, ctr_mask:u8, debounce:u8, enabled:u8, timeout_ms:u16, reserved:u16
 224 speed rule (16): id:u16, byte:u8, len:u8 (1|2), big_endian:u8, enabled:u8 (default 0), scale_x100:u16 (raw→kph×100 multiplier ×100; 0x208: raw is 0.01 kph so 100),
                     deploy_max_kph_x100:u16 (500), retract_above_kph_x100:u16 (1500), reserved[4]
-240 reserved[12] (0)          252 u32 crc32 (IEEE over 0..251)
+240 u8 options (bit0 = sleep disabled; other bits 0)   241 reserved[11] (0)   252 u32 crc32 (IEEE over 0..251)
 ```
 Defaults: rules 0–3 = 0x245 byte 2: FL mask 0xC0 open 0x40 closed 0x80 side L; FR 0x30/0x10/0x20 R;
 RL 0x0C/0x04/0x08 L; RR 0x03/0x01/0x02 R; csum 1, ctr_byte 1, ctr_mask 0x0F, debounce 2, timeout 500.
@@ -230,7 +234,15 @@ Speed rule default: id 0x208, byte 6, len 2, big-endian, disabled, scale_x100 10
 — mode `observe` — if no valid config copy exists at all).
 
 Handoff block (no-init RAM, last 16 B of SRAM, 0x20004FF0): `magic u32 'HOFF' (0x46464F48), request u8 (1 = stay in DFU),
-wdt_resets u8, flags u8, reserved u8, last_state_l u8, last_state_r u8, reserved[6]`.
+wdt_resets u8, flags u8, reset_reason u8 (written by the bootloader, codes as in FW_INFO), last_state_l u8, last_state_r u8,
+reserved[6]`. `wdt_resets` counts consecutive watchdog resets (the app clears it after 30 s of healthy running):
+at 3 the app runs in safe mode (compiled default config, mode observe); at 5–7 the bootloader boots the next
+bootable slot instead of the best one; at 8 it stays in DFU mode (its idle timeout clears the count and boots).
+
+Supply rule for flash writes and motor starts: refused while a relay is on or the supply (PA2) reads 1.0–9.0 V
+(flash) / 1.0 V–`min_supply_dv` (motor), or the PVD flag is set. A reading below 1.0 V means the 12 V input is
+absent and the MCU is fed from the 3.3 V debug header (bench); it is reported as STATUS flag `no_12v` and does
+not block (stock has no supply check for moves at all).
 
 ## 8. Bootloader DFU messages (mode 1)
 
@@ -277,6 +289,13 @@ boots the other slot.
 (`{"version": "x.y.z", "git": "…", "hw_id": 3445, "slots": {"A": {"file":…, "size":…, "sha256":…}, "B": {…}}}`).
 Clients compute the HMAC tag themselves with the device key.
 
+## 10. Client key store (shared by `tools/provision.py`, `wtctl`, HA, iOS import)
+
+`~/.config/wtctl/devices.json`, mode 0600, a JSON object keyed by serial:
+`{"WTTB01234567890": {"key": "<32 lowercase hex>", "address": "00:10:80:12:34:56" or null, "hw_id": 3445,
+"provisioned": "<ISO-8601 time>"}}`. Unknown fields are kept by every writer. The QR code printed at provisioning
+encodes `wt1:<serial>:<key hex>`.
+
 ## Changelog
 
 - 2026-12-19 review: exact module-line matching, leading 0x00, device TX pacing, reset/reconnect rule; raw
@@ -286,3 +305,7 @@ Clients compute the HMAC tag themselves with the device key.
   BUS_HEALTH fail counters u16); CFG CRC owner; CONFIRM write rule; trailer erase-first, magic-last and flag
   reading rules; deterministic target slot; PAGE_END algorithm and DATA-loss handling; FINISH checks and
   seq; DFU recovery flow.
+- 2026-12-19 firmware implementation: config byte 240 = `options` (bit0 sleep disabled, default 0 = sleep like
+  stock); STATUS flag bit7 `no_12v` and the explicit supply rule (bench boards read PA2 ≈ 0); handoff byte 7 =
+  `reset_reason` and the crash-loop thresholds; `reset_reason` codes and `boot_count`; STATUS `doors` = rules 0..3;
+  section 10 key store and QR format.
