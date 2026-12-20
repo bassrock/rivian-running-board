@@ -454,3 +454,18 @@ def test_config_full_range_list():
         c = p.Config.defaults()
         setattr(c.speed, path, v)
         assert c.validate(), path
+
+
+def test_wake_timeline_roundtrip():
+    from wtctl import protocol as p
+
+    tl = p.WakeTimeline(0, 1, 1, 2, 42, 800, 900, 0x6A, 0x5A, 0,
+                        [p.TimelineEntry(0x100, 0, 8, bytes(range(8))), p.TimelineEntry(0x245, 800, 5, b"\x01\x02\x03\x04\x05")])
+    raw = tl.encode()
+    assert len(raw) == 16 + 13 * 2
+    d = p.decode_response(p.MsgType.WAKE_TIMELINE, raw)
+    assert d == tl
+    assert p.WakeTimelineReq(1, 9).encode() == b"\x01\x09"
+    rec = p.LogRecord.decode(bytes(16))
+    rec.type, rec.side, rec.a, rec.b = 14, 3, 900, 1 | (0x5A << 8) | (800 << 16)
+    assert "first door frame 800 ms" in rec.describe()

@@ -631,6 +631,21 @@ class WTClient:
             idx = r.index + len(r.records)
         return out
 
+    async def wake_timeline(self, index: int = 0) -> p.WakeTimeline:
+        """A recorded bus wake-up (0 latest, 1 previous), all entries (fw 1.0.5)."""
+        r = await self.request(MsgType.WAKE_TIMELINE, p.WakeTimelineReq(index, 0))
+        assert isinstance(r, p.WakeTimeline)
+        ents = list(r.entries)
+        while r.valid and r.entries and len(ents) < r.n:
+            r2 = await self.request(MsgType.WAKE_TIMELINE, p.WakeTimelineReq(index, len(ents)))
+            assert isinstance(r2, p.WakeTimeline)
+            if not r2.entries:
+                break
+            ents += r2.entries
+        r.entries = ents
+        r.first = 0
+        return r
+
     # ------------------------------------------------------------------ OTA
 
     async def ota(

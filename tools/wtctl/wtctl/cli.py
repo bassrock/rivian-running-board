@@ -281,6 +281,13 @@ async def cmd_can(args: argparse.Namespace) -> None:
             finally:
                 with contextlib.suppress(Exception):
                     await c.can_subscribe([])
+        elif args.action == "timeline":
+            out_rows, texts = [], []
+            for idx in ([args.index] if args.index is not None else [0, 1]):
+                tl = await c.wake_timeline(idx)
+                out_rows.append(timeline_rows(tl))
+                texts.append(timeline_text(tl))
+            _out(args, out_rows, "\n\n".join(texts))
         elif args.action == "snapshot":
             if args.clear:
                 st = await c.can_snapshot_clear()
@@ -300,6 +307,35 @@ async def cmd_can(args: argparse.Namespace) -> None:
                 return
             recs = await c.can_snapshot_read(st)
             _out(args, snapshot_rows(st, recs), snapshot_text(st, recs))
+
+
+def timeline_rows(tl: p.WakeTimeline) -> dict[str, Any]:
+    return {
+        "index": tl.index, "valid": bool(tl.valid), "trigger": tl.trigger_name, "age_s": tl.age_s,
+        "door_frame_ms": None if tl.door_frame_ms == 0xFFFF else tl.door_frame_ms,
+        "door_valid_ms": None if tl.door_valid_ms == 0xFFFF else tl.door_valid_ms,
+        "door_raw": f"{tl.door_raw:02x}",
+        "doors": {n: p.DoorState((tl.door_vals >> (6 - 2 * i)) & 3).name if ((tl.door_vals >> (6 - 2 * i)) & 3) in (0, 1, 2) else "?"
+                  for i, n in enumerate(p.DOOR_NAMES)},
+        "ids": [{"id": f"0x{e.id:03x}", "dt_ms": e.dt_ms, "dlc": e.dlc, "data": _can_hex(e.data)} for e in tl.entries],
+    }
+
+
+def timeline_text(tl: p.WakeTimeline) -> str:
+    """wtctl can timeline: when each ID first appeared after the bus woke, and when the doors became valid."""
+    which = "latest" if tl.index == 0 else "previous"
+    if not tl.valid:
+        return f"wake timeline ({which}): none recorded"
+    r = timeline_rows(tl)
+    lines = [
+        f"wake timeline ({which}, {tl.age_s} s ago), start: {tl.trigger_name}",
+        f"  first door frame {r['door_frame_ms']} ms, first valid door {r['door_valid_ms']} ms,"
+        f" raw {r['door_raw']}, " + " ".join(f"{k}={v}" for k, v in r["doors"].items()),
+    ]
+    for e in tl.entries:
+        dt = f"{e.dt_ms:>6} ms" if e.dt_ms != 0xFFFF else " later   "
+        lines.append(f"  {dt}  0x{e.id:03x}  [{e.dlc}] {_can_hex(e.data)}")
+    return "\n".join(lines)
 
 
 def snapshot_rows(st: p.CanSnapshotState, recs: list[p.SnapshotRecord]) -> dict[str, Any]:
@@ -441,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_log)
 
     s = sub.add_parser("can", help="CAN introspection")
-    s.add_argument("action", choices=["census", "watch", "snapshot"])
+    s.add_argument("action", choices=["census", "watch", "snapshot", "timeline"])
     s.add_argument("ids", nargs="*", help="hex CAN ids for watch (≤8)")
     s.add_argument("--interval", type=int, default=0, help="watch: min interval per id (ms)")
     s.add_argument("--arm", action="store_true", help="snapshot: arm now (trigger immediately)")
@@ -449,6 +485,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--pre", type=int, default=32, help="snapshot: frames before the trigger")
     s.add_argument("--status", action="store_true", help="snapshot: only show the black-box state")
     s.add_argument("--clear", action="store_true", help="snapshot: drop the capture, back to the rolling black box")
+    s.add_argument("--index", type=int, choices=[0, 1], help="timeline: 0 latest, 1 previous (default both)")
     s.set_defaults(func=cmd_can)
 
     sub.add_parser("health", help="CAN bus health").set_defaults(func=cmd_health)

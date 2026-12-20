@@ -1,4 +1,4 @@
-# Vendored from tools/wtctl/wtctl/protocol.py by tools/sync_ha_protocol.sh (repo rev 389f717).
+# Vendored from tools/wtctl/wtctl/protocol.py by tools/sync_ha_protocol.sh (repo rev 6d8190d).
 # Do not edit here: change the source and re-run the script.
 """WT open firmware BLE protocol v2: pure codec.
 
@@ -77,6 +77,7 @@ class MsgType(IntEnum):
     ENTER_DFU = 0x12
     REBOOT = 0x13
     SUBSCRIBE_STATUS = 0x14
+    WAKE_TIMELINE = 0x15
     DFU_INFO = 0x20
     PAGE_CRCS = 0x21
     DATA = 0x22
@@ -202,6 +203,8 @@ EVENT_TYPES = {
     11: "WAKE",
     12: "RULE_STALE",
     13: "SNAPSHOT",
+    14: "TIMELINE",
+    15: "TIMELINE_ID",
 }
 
 # MOVE_START b: why the move started
@@ -727,6 +730,17 @@ class LogRecord(Msg):
             }
         if t == 13:
             return {"reason": SNAP_REASONS.get(self.a, self.a), "frames": self.b}
+        if t == 14:
+            return {
+                "ids": self.side,
+                "door_valid_ms": None if self.a == 0xFFFF else self.a,
+                "door_frame_ms": None if (self.b >> 16) == 0xFFFF else self.b >> 16,
+                "trigger": TL_TRIGGERS.get(self.b & 0xFF, self.b & 0xFF),
+                "doors": (self.b >> 8) & 0xFF,
+            }
+        if t == 15:
+            return {"index": self.side, "id": self.a, "dt_ms": self.b & 0xFFFF,
+                    "data01": [(self.b >> 16) & 0xFF, (self.b >> 24) & 0xFF]}
         return {}
 
     def describe(self) -> str:
@@ -774,6 +788,14 @@ class LogRecord(Msg):
             return f"rule {_rule_name(self.side)} valid again: {door}, raw {raw:02x}"
         if t == 13:
             return f"CAN snapshot frozen: {SNAP_REASONS.get(self.a, f'reason {self.a}')}, {self.b} frames in ring"
+        if t == 14:
+            d = self.details()
+            dv = "none" if d["door_valid_ms"] is None else _ms(d["door_valid_ms"])
+            df = "none" if d["door_frame_ms"] is None else _ms(d["door_frame_ms"])
+            return f"wake timeline ({d['trigger']}): {self.side} ids, first door frame {df}, first valid door {dv}"
+        if t == 15:
+            return (f"  timeline #{self.side}: 0x{self.a:03x} at {self.b & 0xFFFF} ms,"
+                    f" data {(self.b >> 16) & 0xFF:02x} {(self.b >> 24) & 0xFF:02x}")
         return f"type={t} side={self.side} a={self.a} b={self.b}"
 
 
@@ -1406,6 +1428,68 @@ class CanRecords(Msg):
         return cls(drops, recs)
 
 
+# WAKE_TIMELINE trigger / TIMELINE record
+TL_TRIGGERS = {1: "first new frame", 2: "PA0 edge wake", 3: "CAN RX edge wake"}
+
+
+@dataclass
+class WakeTimelineReq(Msg):
+    FMT: ClassVar[str] = "BB"
+    index: int = 0  # 0 latest, 1 previous
+    first: int = 0  # first entry to return
+
+
+@dataclass
+class TimelineEntry:
+    id: int
+    dt_ms: int  # ms from the timeline start (0xFFFF = later)
+    dlc: int
+    data: bytes
+
+
+@dataclass
+class WakeTimeline(Msg):
+    """WAKE_TIMELINE response (fw 1.0.5): one page (≤ 9 entries) of a recorded bus wake-up."""
+
+    index: int = 0
+    valid: int = 0
+    trigger: int = 0
+    n: int = 0
+    age_s: int = 0
+    door_frame_ms: int = 0xFFFF  # first door frame a rule accepted
+    door_valid_ms: int = 0xFFFF  # first valid (debounced) door reading
+    door_raw: int = 0
+    door_vals: int = 0  # rules 0..3, 2 bits each (FL<<6 | FR<<4 | RL<<2 | RR)
+    first: int = 0
+    entries: list[TimelineEntry] = field(default_factory=list)
+
+    def encode(self) -> bytes:
+        out = struct.pack("<BBBBIHHBBBB", self.index, self.valid, self.trigger, self.n, self.age_s,
+                          self.door_frame_ms, self.door_valid_ms, self.door_raw, self.door_vals, self.first,
+                          len(self.entries))
+        for e in self.entries:
+            out += struct.pack("<HHB8s", e.id, e.dt_ms, e.dlc, bytes(e.data).ljust(8, b"\x00"))
+        return out
+
+    @classmethod
+    def decode(cls, payload: bytes) -> WakeTimeline:
+        if len(payload) < 16:
+            raise ProtocolError("WAKE_TIMELINE: short")
+        f = struct.unpack_from("<BBBBIHHBBBB", payload)
+        k = f[10]
+        if len(payload) < 16 + 13 * k:
+            raise ProtocolError("WAKE_TIMELINE: truncated")
+        ents = []
+        for i in range(k):
+            eid, dt, dlc, data = struct.unpack_from("<HHB8s", payload, 16 + 13 * i)
+            ents.append(TimelineEntry(eid, dt, dlc, data[: min(dlc, 8)]))
+        return cls(*f[:10], entries=ents)
+
+    @property
+    def trigger_name(self) -> str:
+        return TL_TRIGGERS.get(self.trigger, str(self.trigger))
+
+
 # --------------------------------------------------------------------------- codec tables
 
 REQUESTS: dict[int, type[Msg]] = {
@@ -1428,6 +1512,7 @@ REQUESTS: dict[int, type[Msg]] = {
     MsgType.ENTER_DFU: Empty,
     MsgType.REBOOT: Empty,
     MsgType.SUBSCRIBE_STATUS: SubscribeStatusReq,
+    MsgType.WAKE_TIMELINE: WakeTimelineReq,
     MsgType.DFU_INFO: Empty,
     MsgType.PAGE_CRCS: PageCrcsReq,
     MsgType.DATA: DataReq,
@@ -1456,6 +1541,7 @@ RESPONSES: dict[int, type[Msg]] = {
     MsgType.ENTER_DFU: Ok,
     MsgType.REBOOT: Ok,
     MsgType.SUBSCRIBE_STATUS: Ok,
+    MsgType.WAKE_TIMELINE: WakeTimeline,
     MsgType.DFU_INFO: DfuInfo,
     MsgType.PAGE_CRCS: PageCrcsResp,
     MsgType.PAGE_END: PageEndResp,
