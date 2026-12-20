@@ -23,6 +23,12 @@ public struct OTAProgress: Sendable, Equatable {
     public var message = ""
 
     public var fraction: Double { pagesTotal == 0 ? 0 : Double(pagesDone) / Double(pagesTotal) }
+
+    public init(phase: Phase, targetSlot: Slot? = nil, pagesTotal: Int = 0, pagesDone: Int = 0, pagesSkipped: Int = 0,
+                message: String = "") {
+        self.phase = phase; self.targetSlot = targetSlot; self.pagesTotal = pagesTotal
+        self.pagesDone = pagesDone; self.pagesSkipped = pagesSkipped; self.message = message
+    }
 }
 
 public enum OTAError: Error, Sendable, Equatable, CustomStringConvertible {

@@ -1,0 +1,59 @@
+# Generate RunningBoards.xcodeproj with: cd ios && xcodegen
+name: RunningBoards
+options:
+  bundleIdPrefix: dev.bassrock
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+packages:
+  WTProtocol:
+    path: WTProtocol
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+targets:
+  RunningBoards:
+    type: application
+    platform: iOS
+    sources:
+      - RunningBoards
+    dependencies:
+      - package: WTProtocol
+        product: WTProtocol
+      - package: WTProtocol
+        product: WTClient
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.bassrock.runningboards
+        PRODUCT_NAME: RunningBoards
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_PREVIEWS: YES
+    info:
+      path: RunningBoards/Info.plist
+      properties:
+        CFBundleDisplayName: Running Boards
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSBluetoothAlwaysUsageDescription: Running Boards connects over Bluetooth to your running-board controller to show its state, change settings and update its firmware.
+        NSCameraUsageDescription: The camera scans the QR code that holds your controller's device key.
+        LSSupportsOpeningDocumentsInPlace: false
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Firmware release
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [com.pkware.zip-archive, public.zip-archive]
+          - CFBundleTypeName: Firmware image or key store
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [public.data, public.json]
+schemes:
+  RunningBoards:
+    build:
+      targets:
+        RunningBoards: all
+    test:
+      targets:
+        - package: WTProtocol/WTProtocolTests
+        - package: WTProtocol/WTClientTests
