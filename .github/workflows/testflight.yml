@@ -32,7 +32,7 @@ jobs:
             echo "ok=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         if: steps.secrets.outputs.ok == 'true'
 
       - uses: maxim-lobanov/setup-xcode@v1
@@ -49,7 +49,10 @@ jobs:
         if: steps.secrets.outputs.ok == 'true'
         run: |
           KEY="$RUNNER_TEMP/AuthKey_${ASC_KEY_ID}.p8"
-          printf '%s\n' "$ASC_KEY_P8" > "$KEY"
+          # Normalise to a PEM file whether the secret holds the .p8 as-is, the base64 body only,
+          # or a copy whose line breaks were flattened (e.g. from a password manager field).
+          BODY=$(printf '%s' "$ASC_KEY_P8" | sed -e 's/-----BEGIN PRIVATE KEY-----//' -e 's/-----END PRIVATE KEY-----//' | tr -d ' \r\n\t\\')
+          { echo "-----BEGIN PRIVATE KEY-----"; printf '%s' "$BODY" | fold -w 64; echo; echo "-----END PRIVATE KEY-----"; } > "$KEY"
           chmod 600 "$KEY"
           echo "ASC_KEY_PATH=$KEY" >> "$GITHUB_ENV"
           # Build numbers must increase: date + time (UTC), e.g. 20261220.1003
