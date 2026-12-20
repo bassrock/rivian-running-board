@@ -27,6 +27,7 @@ struct motor_cfg {
 	uint32_t silent_open_retract_ms; /* door open when bus went silent: retract after, default 300000 */
 	uint8_t  max_moves_per_min; /* deploys per minute per side, default 20, max 24; retract is never limited */
 	uint8_t  auto_enabled;    /* door-driven moves on (0 = observe only) */
+	uint16_t retract_delay_ms; /* auto retract not before this long after the doors closed, default 0 */
 };
 
 struct side_ctl {
@@ -41,6 +42,7 @@ struct side_ctl {
 	uint8_t  last_door;       /* last valid door value seen (enum door_val), 0 = none yet */
 	uint8_t  silent_handled;  /* CAN-silent action already done for this outage */
 	uint32_t silent_since;
+	uint32_t t_notclosed;     /* last time the door input was not CLOSED (retract delay) */
 	uint16_t peak;            /* peak current of the current/last run */
 	uint32_t runs, timeouts, overcurrents;
 };
@@ -53,6 +55,8 @@ struct motor_in {
 	uint16_t supply_dv;
 	bool inhibit;             /* PB0 low, observe mode, DFU pending ... */
 	uint8_t cmd[2];           /* enum mcmd, consumed */
+	bool no_deploy;           /* speed rule: no automatic deploy */
+	bool force_retract;       /* speed rule: retract a deployed board */
 };
 
 struct motor {
@@ -62,6 +66,8 @@ struct motor {
 
 void motor_default_cfg(struct motor_cfg *c);
 void motor_init(struct motor *m, const struct motor_cfg *c);
+void motor_clamp_cfg(struct motor_cfg *c);                 /* apply the compiled hard limits */
+void motor_set_cfg(struct motor *m, const struct motor_cfg *c);  /* new config, state kept */
 void motor_step(struct motor *m, struct motor_in *in);   /* call every 1 ms (or faster) */
 /* Fast over-current check for the 1 kHz ISR; returns true if the side was stopped. */
 bool motor_oc_isr(struct motor *m, int side, uint16_t counts, uint32_t now);

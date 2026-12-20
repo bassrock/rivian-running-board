@@ -1,0 +1,593 @@
+#include "app.h"
+#include "cfgstore.h"
+#include "hw.h"
+#include "relay.h"
+#include "../../common/flash.h"
+#include "../../common/hal.h"
+#include "../../common/layout.h"
+#include "../../common/prov.h"
+#include "../../common/slots.h"
+#include <string.h>
+
+struct app app;
+
+/* ------------------------------------------------------------------ helpers */
+
+static int relays_on(void) { return app.motor.s[0].coil != COIL_OFF || app.motor.s[1].coil != COIL_OFF; }
+static int no_12v(void) { return app.supply_dv < 10; }
+
+/* Flash guard (PROTOCOL_V2 section 7 supply rule): no relay on, PVD clear, supply >= 9.0 V or no 12 V at all. */
+int app_flash_ok(void)
+{
+	return !relays_on() && !app.pend_cmd[0] && !app.pend_cmd[1] && !hw_pvd_low() &&
+	       (no_12v() || app.supply_dv >= 90);
+}
+
+static uint16_t motor_supply(void)
+{
+	if (hw_pvd_low()) return 0;
+	return no_12v() ? 0xFFFF : app.supply_dv;   /* bench: no 12 V sense, not a brown-out */
+}
+
+static void queue_ev(uint8_t type, uint8_t side, uint16_t a, uint32_t b)
+{
+	struct ev_rec r = { (app.now - app.t_boot) / 1000u, ev_head() + app.evq_n, type, side, a, b };
+	if (app.evq_n < sizeof app.evq / sizeof app.evq[0]) app.evq[app.evq_n++] = r;
+	else app.ev_dropped++;
+	uint8_t w[16];
+	ev_wire(&r, w);
+	sess_notify(&app.sess, T_N_EVENT, w, 16);
+}
+
+static void update_inputs(void);
+
+static void apply_cfg(void)
+{
+	struct motor_cfg mc;
+	cfg_to_motor(app.cfg, &mc);
+	uint32_t k = hw_irq_save();
+	motor_set_cfg(&app.motor, &mc);
+	cfg_to_doors(app.cfg, &app.doors);
+	cfg_to_speed(app.cfg, &app.speed);
+	hw_irq_restore(k);
+	app.mode = app.cfg[CO_MODE];
+	app.options = app.cfg[CO_OPTIONS];
+	uint16_t ids[DOOR_MAX_RULES + 1];
+	int n = 0;
+	for (int i = 0; i < app.doors.n; i++) {
+		if (!app.doors.rule[i].enabled) continue;
+		int dup = 0;
+		for (int j = 0; j < n; j++) dup |= ids[j] == app.doors.rule[i].id;
+		if (!dup) ids[n++] = app.doors.rule[i].id;
+	}
+	if (app.speed.enabled) {
+		int dup = 0;
+		for (int j = 0; j < n; j++) dup |= ids[j] == app.speed.id;
+		if (!dup) ids[n++] = app.speed.id;
+	}
+	hw_can_config(app.cfg[CO_BITRATE], ids, n);
+	update_inputs();
+}
+
+static int write_cfg(const uint8_t b[CFG_SIZE])
+{
+	if (!app_flash_ok()) return FL_ERR_GUARD;
+	int rc = cfgs_write(b);
+	if (rc != FL_OK) app.flash_errors++;
+	return rc;
+}
+
+static int speed_valid(void)
+{
+	return app.speed.enabled && app.speed_seen && app.now - app.speed_ms < 500;
+}
+
+/* ------------------------------------------------------------------ status */
+
+void app_status(uint8_t o[64])
+{
+	memset(o, 0, 64);
+	const struct ev_counters *c = ev_counts();
+	wr32(o, (app.now - app.t_boot) / 1000u);
+	o[4] = app.mode;
+	o[5] = (uint8_t)((app.can_alive ? 1 : 0) | (app.inhibit_pb0 ? 2 : 0) | (hw_pb14() ? 4 : 0) |
+			 (app.safe_mode ? 8 : 0) | (!app.confirmed ? 16 : 0) | (speed_valid() ? 32 : 0) |
+			 (sess_authed(&app.sess) ? 64 : 0) | (no_12v() ? 128 : 0));
+	uint8_t d = 0;
+	for (int i = 0; i < 4; i++) d = (uint8_t)(d | doors_rule_val(&app.doors, app.now, i) << (6 - 2 * i));
+	o[6] = d;
+	for (int s = 0; s < 2; s++) {
+		const struct side_ctl *sc = &app.motor.s[s];
+		o[7 + s] = sc->st; o[9 + s] = sc->fault; o[11 + s] = sc->last_end;
+		wr16(o + 18 + 2 * s, app.adc[s ? 2 : 0]);
+		wr16(o + 22 + 2 * s, sc->peak);
+		uint32_t stock_r = app.prov ? (s ? app.prov->stock_runs_r : app.prov->stock_runs_l) : 0;
+		uint32_t stock_t = app.prov ? (s ? app.prov->stock_timeouts_r : app.prov->stock_timeouts_l) : 0;
+		wr32(o + 26 + 4 * s, stock_r + c->runs[s]);
+		wr32(o + 34 + 4 * s, stock_t + c->timeouts[s]);
+	}
+	wr16(o + 14, app.supply_dv);
+	o[16] = (uint8_t)app.temp_c;
+	wr16(o + 42, app.can.fps);
+	uint32_t age = app.can.frames ? app.now - app.can.last_ms : 0xFFFF;
+	wr16(o + 44, (uint16_t)(age > 0xFFFF ? 0xFFFF : age));
+	uint8_t rec, tec, lec;
+	hw_can_errors(&rec, &tec, &lec);
+	o[46] = rec; o[47] = lec;
+	wr16(o + 48, speed_valid() ? app.speed_kph_x100 : 0);
+	wr32(o + 50, app.boot.fw_version);
+	wr32(o + 54, ev_head());
+	o[58] = app.cfg[CO_BITRATE];
+}
+
+/* ------------------------------------------------------------------ protocol */
+
+static void hello_info(uint8_t o[33])
+{
+	o[0] = 2; o[1] = 0; o[2] = 0;
+	wr32(o + 3, (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4));
+	wr16(o + 7, HW_ID);
+	wr32(o + 9, app.boot.fw_version);
+	wr32(o + 13, app.boot.git);
+	memset(o + 17, 0, 16);
+	if (app.prov) memcpy(o + 17, app.prov->serial, 16);
+}
+
+static size_t entropy(uint8_t o[16])
+{
+	wr32(o, hw_entropy());
+	wr32(o + 4, app.now);
+	wr16(o + 8, app.adc[0]); wr16(o + 10, app.adc[3]);
+	wr32(o + 12, ev_counts()->boots);
+	return 16;
+}
+
+static void ended(int idle)
+{
+	app.status_sub = 0;
+	canmon_unsubscribe(&app.can);
+	memcpy(app.staging, app.cfg, CFG_SIZE);
+	if (idle) { hw_ble_power(0); app.pulse_until = app.now + 1000; }
+}
+
+static void on_auth(void) { memcpy(app.staging, app.cfg, CFG_SIZE); }
+
+static void fw_info(uint8_t *o)
+{
+	struct slot_info si;
+	o[0] = app.boot.running_slot;
+	wr32(o + 1, app.boot.boot_version);
+	for (int s = 0; s < 2; s++) { slot_read(s, &si); slot_info_put(&si, o + 5 + 20 * s); }
+	o[45] = app.boot.reset_reason;
+	wr32(o + 46, ev_counts()->boots);
+}
+
+static int moves_allowed(void)
+{
+	return (app.mode == MODE_AUTO || app.mode == MODE_MANUAL) && !app.safe_mode && app.prov &&
+	       !app.inhibit_pb0 && app.action == ACT_NONE;
+}
+
+static int handle(uint8_t t, const uint8_t *p, size_t n, uint8_t *r, uint8_t *rt)
+{
+	*rt = (uint8_t)(t | 0x80);
+	switch (t) {
+	case T_STATUS:
+		if (n) break;
+		app_status(r);
+		return 64;
+	case T_FW_INFO:
+		if (n) break;
+		fw_info(r);
+		return 50;
+	case T_MOVE: {
+		if (n != 3 || p[0] < 1 || p[0] > 3 || p[1] < 1 || p[1] > 2 || p[2] > 1) break;
+		if (!moves_allowed()) return sess_err(r, rt, t, E_STATE);
+		if (p[1] == 1 && app.speed.enabled) {
+			if (speed_valid() ? app.speed_kph_x100 > app.speed.deploy_max : !p[2]) return sess_err(r, rt, t, E_STATE);
+		}
+		uint16_t sup = motor_supply();
+		if (sup < app.motor.cfg.min_supply_dv) return sess_err(r, rt, t, E_BUSY);
+		uint32_t k = hw_irq_save();
+		for (int s = 0; s < 2; s++)
+			if (p[0] & (1 << s)) app.pend_cmd[s] = p[1] == 1 ? CMD_DEPLOY : CMD_RETRACT;
+		hw_irq_restore(k);
+		r[0] = 0;
+		return 1;
+	}
+	case T_STOP: {
+		if (n != 1 || p[0] > 3) break;
+		uint32_t k = hw_irq_save();
+		for (int s = 0; s < 2; s++)
+			if (p[0] & (1 << s)) app.pend_cmd[s] = CMD_STOP;
+		hw_irq_restore(k);
+		r[0] = 0;
+		return 1;
+	}
+	case T_SET_MODE: {
+		if (n != 1 || p[0] > 3) break;
+		if (app.safe_mode) return sess_err(r, rt, t, E_STATE);
+		if (p[0] != app.mode || !app.have_cfg) {
+			uint8_t b[CFG_SIZE];
+			memcpy(b, app.cfg, CFG_SIZE);
+			b[CO_MODE] = p[0];
+			cfg_seal(b);
+			if (!app_flash_ok()) return sess_err(r, rt, t, E_BUSY);
+			if (write_cfg(b) != FL_OK) return sess_err(r, rt, t, E_FLASH);
+			memcpy(app.cfg, b, CFG_SIZE);
+			app.have_cfg = 1;
+			apply_cfg();
+			queue_ev(EV_MODE, 0, p[0], 0);
+		}
+		r[0] = 0;
+		return 1;
+	}
+	case T_CFG_GET: {
+		if (n != 3) break;
+		uint16_t off = rd16(p);
+		uint8_t len = p[2];
+		if (len < 1 || len > 128 || off + len > CFG_SIZE) break;
+		wr16(r, off);
+		memcpy(r + 2, app.cfg + off, len);
+		return 2 + len;
+	}
+	case T_CFG_SET: {
+		if (n < 3 || n > 130) break;
+		uint16_t off = rd16(p);
+		size_t len = n - 2;
+		if (off + len > CFG_SIZE) break;
+		memcpy(app.staging + off, p + 2, len);
+		r[0] = 0;
+		return 1;
+	}
+	case T_CFG_COMMIT: {
+		if (n != 1 || p[0] > 2) break;
+		uint8_t reason = CFG_OK;
+		if (p[0] == 1) {
+			memcpy(app.staging, app.cfg, CFG_SIZE);
+		} else {
+			uint8_t b[CFG_SIZE];
+			if (p[0] == 2) cfg_defaults(b, MODE_AUTO); else memcpy(b, app.staging, CFG_SIZE);
+			reason = (uint8_t)cfg_check(b);
+			if (reason == CFG_OK && write_cfg(b) != FL_OK) reason = CFG_BAD_FLASH;
+			if (reason == CFG_OK) {
+				memcpy(app.cfg, b, CFG_SIZE);
+				app.have_cfg = 1;
+				apply_cfg();
+			}
+			memcpy(app.staging, app.cfg, CFG_SIZE);
+			queue_ev(EV_CFG, 0, reason, 0);
+		}
+		r[0] = 0;
+		r[1] = reason;
+		return 2;
+	}
+	case T_LOG_READ: {
+		if (n != 5 || p[4] > 7) break;
+		struct ev_rec recs[7];
+		int k = ev_read(rd32(p), p[4], recs);
+		wr32(r, ev_head());
+		wr32(r + 4, ev_oldest());
+		r[8] = (uint8_t)k;
+		for (int i = 0; i < k; i++) ev_wire(&recs[i], r + 9 + 16 * i);
+		return 9 + 16 * k;
+	}
+	case T_BUS_HEALTH: {
+		if (n) break;
+		uint8_t rec, tec, lec;
+		hw_can_errors(&rec, &tec, &lec);
+		r[0] = app.cfg[CO_BITRATE];
+		wr16(r + 1, app.can.fps);
+		uint32_t age = app.can.frames ? app.now - app.can.last_ms : 0xFFFF;
+		wr16(r + 3, (uint16_t)(age > 0xFFFF ? 0xFFFF : age));
+		r[5] = rec; r[6] = tec; r[7] = lec;
+		wr32(r + 8, app.can.overruns);
+		wr32(r + 12, app.can.frames);
+		r[16] = app.doors.n;
+		for (int i = 0; i < app.doors.n; i++) {
+			const struct door_state *s = &app.doors.st[i];
+			uint8_t *e = r + 17 + 7 * i;
+			uint32_t a = s->seen ? app.now - s->last_ms : 0xFFFF;
+			wr16(e, (uint16_t)(a > 0xFFFF ? 0xFFFF : a));
+			e[2] = doors_rule_val(&app.doors, app.now, i);
+			wr16(e + 3, (uint16_t)(s->csum_fail > 0xFFFF ? 0xFFFF : s->csum_fail));
+			wr16(e + 5, (uint16_t)(s->ctr_fail > 0xFFFF ? 0xFFFF : s->ctr_fail));
+		}
+		return 17 + 7 * app.doors.n;
+	}
+	case T_CAN_CENSUS:
+		if (n != 1) break;
+		return canmon_census(&app.can, p[0], r);
+	case T_CAN_SUBSCRIBE:
+		if (canmon_subscribe(&app.can, p, n, app.now) < 0) break;
+		r[0] = 0;
+		return 1;
+	case T_CAN_SNAPSHOT: {
+		int k = canmon_snapshot(&app.can, p, n, r, app.now);
+		if (k < 0) break;
+		return k;
+	}
+	case T_CONFIRM: {
+		if (n) break;
+		if (app.confirmed) { r[0] = 0; return 1; }
+		if (!app_flash_ok()) return sess_err(r, rt, t, E_BUSY);
+		uint32_t a = slot_trailer(app.boot.running_slot) + TR_CONFIRM;
+		fl_program16(a, 0x0000);
+		if (rd16(hal_flash_ptr(a)) != 0x0000) { app.flash_errors++; return sess_err(r, rt, t, E_FLASH); }
+		app.confirmed = 1;
+		struct slot_info si;
+		slot_read(app.boot.running_slot, &si);
+		queue_ev(EV_OTA, app.boot.running_slot, 0, si.seq);
+		r[0] = 0;
+		return 1;
+	}
+	case T_ENTER_DFU:
+	case T_REBOOT:
+		if (n) break;
+		app.action = t == T_ENTER_DFU ? ACT_DFU : ACT_REBOOT;
+		app.action_at = app.now;
+		{
+			uint32_t k = hw_irq_save();
+			app.min.inhibit = true;          /* relays off at the next tick */
+			hw_irq_restore(k);
+		}
+		r[0] = 0;
+		return 1;
+	case T_SUBSCRIBE_STATUS:
+		if (n != 1 || p[0] > 1) break;
+		app.status_sub = p[0];
+		app.t_status = app.now;
+		r[0] = 0;
+		return 1;
+	default:
+		return sess_err(r, rt, t, E_UNSUPPORTED);
+	}
+	return sess_err(r, rt, t, E_BAD_ARG);
+}
+
+static void send(const uint8_t *w, size_t n) { hw_send(w, n); }
+static const struct sess_ops ops = { hello_info, entropy, handle, ended, on_auth, send };
+
+/* ------------------------------------------------------------------ init */
+
+void app_init(const struct app_boot *b, uint32_t now)
+{
+	memset(&app, 0, sizeof app);
+	app.boot = *b;
+	app.now = app.t_boot = app.sleep_timer_base = now;
+	app.supply_dv = 0;
+	app.prov = prov_get();
+	if (app.prov) { app.motor_reverse = app.prov->motor_reverse ? 1 : 0; app.swap_sides = app.prov->swap_sides ? 1 : 0; }
+	ev_init();
+	app.safe_mode = b->wdt_resets >= 3;
+	if (app.safe_mode) cfg_defaults(app.cfg, MODE_OBSERVE);
+	else if (cfgs_load(app.cfg)) app.have_cfg = 1;
+	else cfg_defaults(app.cfg, MODE_OBSERVE);
+	memcpy(app.staging, app.cfg, CFG_SIZE);
+	struct motor_cfg mc;
+	cfg_to_motor(app.cfg, &mc);
+	motor_init(&app.motor, &mc);
+	doors_default(&app.doors);
+	canmon_init(&app.can);
+	apply_cfg();
+	app.min.inhibit = true;            /* until the first poll computed the real inputs */
+	for (int i = 0; i < DOOR_MAX_RULES; i++) app.prev_door[i] = DOOR_INVALID;
+	app.prev_can_alive = 1;            /* the boot grace period counts as alive: no event for it */
+	sess_init(&app.sess, &ops, app.prov ? app.prov->key : 0);
+	frx_init(&app.rx);
+	uint32_t flag = slot_trailer(b->running_slot) + TR_CONFIRM;
+	fl_allow_flag(flag);
+	app.confirmed = rd16(hal_flash_ptr(flag)) == 0x0000;
+	queue_ev(EV_BOOT, b->running_slot, b->reset_reason, b->fw_version);
+	/* rollback: the other slot is newer, was tried and marked bad; log it once */
+	struct slot_info me, other;
+	slot_read(b->running_slot, &me);
+	slot_read(!b->running_slot, &other);
+	if (other.rec && other.bad && other.seq > me.seq) {
+		struct ev_rec last;
+		if (!ev_last(EV_OTA, &last) || last.a != 1 || last.b != other.seq)
+			queue_ev(EV_OTA, (uint8_t)!b->running_slot, 1, other.seq);
+	}
+}
+
+/* ------------------------------------------------------------------ interrupt context */
+
+void app_tick(uint32_t now, const uint16_t adc[4])
+{
+	app.ticks++;
+	memcpy(app.adc, adc, sizeof app.adc);
+	if (!relays_on()) {
+		app.supply_acc += adc[1];
+		if (++app.supply_n == 64) {
+			app.supply_dv = (uint16_t)(app.supply_acc / 64u / 20u);   /* V x 10 = counts / 20 (stock) */
+			app.supply_acc = 0;
+			app.supply_n = 0;
+		}
+	}
+	struct motor_in in = app.min;
+	in.now = now;
+	in.current[0] = adc[0];
+	in.current[1] = adc[2];
+	in.supply_dv = motor_supply();
+	in.cmd[0] = app.pend_cmd[0];
+	in.cmd[1] = app.pend_cmd[1];
+	app.pend_cmd[0] = app.pend_cmd[1] = CMD_NONE;
+	motor_step(&app.motor, &in);
+	hw_relays(relay_pins(app.motor.s[0].coil, app.motor.s[1].coil, app.motor_reverse));
+}
+
+void app_can_frame(uint32_t now, uint16_t id, uint8_t dlc, const uint8_t *d)
+{
+	canmon_frame(&app.can, now, id, dlc, d);
+	doors_feed(&app.doors, now, id, d, dlc);
+	const struct speed_rule *s = &app.speed;
+	if (s->enabled && id == s->id && dlc >= s->byte + s->len) {
+		uint32_t raw = s->len == 2 ? (s->big_endian ? (uint32_t)(d[s->byte] << 8 | d[s->byte + 1])
+							    : (uint32_t)(d[s->byte] | d[s->byte + 1] << 8))
+					   : d[s->byte];
+		uint32_t v = raw * s->scale_x100 / 100u;
+		app.speed_kph_x100 = (uint16_t)(v > 0xFFFF ? 0xFFFF : v);
+		app.speed_ms = now;
+		app.speed_seen = 1;
+	}
+}
+
+void app_can_overrun(void) { app.can.overruns++; }
+
+/* ------------------------------------------------------------------ main loop */
+
+void app_rx(const uint8_t *b, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		int r = frx_byte(&app.rx, b[i]);
+		if (r == FR_FRAME) sess_rx(&app.sess, app.rx.raw, app.rx.rawlen, app.now);
+		else if (r == FR_CONNECTED || r == FR_DISCONNECTED) sess_module_event(&app.sess);
+	}
+}
+
+static void detect_events(void)
+{
+	for (int i = 0; i < app.doors.n && i < DOOR_MAX_RULES; i++) {
+		uint8_t v = doors_rule_val(&app.doors, app.now, i);
+		if (v != app.prev_door[i]) {
+			if (v != DOOR_INVALID) queue_ev(EV_DOOR, (uint8_t)i, v, 0);
+			app.prev_door[i] = v;
+		}
+	}
+	for (int s = 0; s < 2; s++) {
+		const struct side_ctl *sc = &app.motor.s[s];
+		uint8_t coil = sc->coil;
+		if (coil != app.prev_coil[s]) {
+			if (app.prev_coil[s] != COIL_OFF)
+				queue_ev(EV_MOVE_END, (uint8_t)s, sc->last_end,
+					 (uint32_t)sc->peak << 16 | ((app.now - app.move_t0[s]) & 0xFFFF));
+			if (coil != COIL_OFF) { app.move_t0[s] = app.now; queue_ev(EV_MOVE_START, (uint8_t)s, coil, 0); }
+			app.prev_coil[s] = coil;
+		}
+		if (sc->fault != app.prev_fault[s]) {
+			if (sc->fault) queue_ev(EV_FAULT, (uint8_t)s, sc->fault, 0);
+			app.prev_fault[s] = sc->fault;
+		}
+	}
+	if (app.can_alive != app.prev_can_alive) {
+		queue_ev(EV_CAN_SILENT, 0, app.can_alive ? 0 : 1, 0);
+		app.prev_can_alive = app.can_alive;
+	}
+}
+
+/* Motor inputs for the 1 kHz tick: doors per side, CAN health, inhibit, speed rule. Called every 10 ms and
+ * right after anything that changes them (mode, config), so a command never meets stale inputs. */
+static void update_inputs(void)
+{
+	uint32_t now = app.now;
+	uint8_t dl = doors_side(&app.doors, now, SIDE_LEFT), dr = doors_side(&app.doors, now, SIDE_RIGHT);
+	int sv = speed_valid();
+	struct motor_in in;
+	memset(&in, 0, sizeof in);
+	in.door[0] = app.swap_sides ? dr : dl;
+	in.door[1] = app.swap_sides ? dl : dr;
+	in.can_alive = app.can_alive;
+	in.inhibit = app.mode >= MODE_OBSERVE || app.safe_mode || app.inhibit_pb0 || !app.prov || app.action != ACT_NONE;
+	in.no_deploy = sv && app.speed_kph_x100 > app.speed.deploy_max;
+	in.force_retract = sv && app.speed_kph_x100 > app.speed.retract_above;
+	uint32_t k = hw_irq_save();
+	app.min = in;
+	hw_irq_restore(k);
+}
+
+static void poll10(void)
+{
+	uint32_t now = app.now;
+	/* PB0 low for 600 ms = boards disabled */
+	if (!hw_pb0()) {
+		if (!app.pb0_low_since) app.pb0_low_since = now ? now : 1;
+		if (now - app.pb0_low_since >= APP_PB0_INHIBIT_MS) app.inhibit_pb0 = 1;
+	} else {
+		app.pb0_low_since = 0;
+		app.inhibit_pb0 = 0;
+	}
+	/* CAN alive; after boot the bus gets silent_ms of grace before the silent rule applies */
+	app.can_alive = app.can.frames ? now - app.can.last_ms < app.motor.cfg.silent_ms
+				       : now - app.t_boot < app.motor.cfg.silent_ms;
+	update_inputs();
+	uint8_t dl = doors_side(&app.doors, now, SIDE_LEFT), dr = doors_side(&app.doors, now, SIDE_RIGHT);
+	detect_events();
+	canmon_tick(&app.can, now);
+	/* die temperature (stock formula) */
+	int32_t mv = (int32_t)app.adc[3] * 3300 / 4096;
+	app.temp_c = (int8_t)((1430 - mv) * 10 / 43 + 14);
+	/* LEDs: heartbeat 1 Hz with valid door signals, fast without them, slow with no traffic */
+	uint32_t period = !app.can.frames || now - app.can.last_ms > 2000 ? 2000 : (dl == DOOR_INVALID ? 200 : 1000);
+	hw_leds((now % period) < period / 2, dl == DOOR_OPEN, dr == DOOR_OPEN);
+}
+
+/* Sleep as stock (ARCHITECTURE.md section 5): 30 s without a CAN frame (60 s after boot), no session, no relay,
+ * confirmed image, nothing pending, and no board out while the automatic logic owns it (the CAN-silent retract
+ * must run first). options bit0 disables sleep; so does no_12v (bench supply). */
+int app_sleep_ok(void)
+{
+	if (app.options & CFG_OPT_NO_SLEEP) return 0;
+	if (no_12v()) return 0;            /* bench (3.3 V debug supply): stay reachable */
+	if (!app.confirmed || sess_authed(&app.sess) || relays_on() || app.pend_cmd[0] || app.pend_cmd[1]) return 0;
+	if (app.evq_n || app.action != ACT_NONE || app.pulse_until) return 0;
+	uint32_t last = app.sleep_timer_base;
+	if (app.can.frames && (int32_t)(app.can.last_ms - last) > 0) last = app.can.last_ms;
+	if (app.now - last < APP_SLEEP_IDLE_MS || app.now - app.t_boot < APP_SLEEP_BOOT_MS) return 0;
+	int automatic = app.motor.cfg.auto_enabled && !app.min.inhibit;
+	for (int s = 0; s < 2; s++) {
+		uint8_t st = app.motor.s[s].st;
+		if (automatic && st != M_RETRACTED && st != M_UNKNOWN && st != M_FAULT) return 0;
+	}
+	return 1;
+}
+
+void app_woke(uint32_t now)
+{
+	app.now = now;
+	app.sleep_timer_base = now;
+	app.sleeps++;
+}
+
+void app_poll(uint32_t now)
+{
+	app.now = now;
+	sess_poll(&app.sess, now);
+	if (now - app.t_last_poll10 >= 10) { app.t_last_poll10 = now; poll10(); }
+	/* event log: one record per pass, only when flash writes are allowed */
+	if (app.evq_n && app_flash_ok()) {
+		struct ev_rec r = app.evq[0];
+		if (ev_append(&r) != FL_OK) app.flash_errors++;
+		memmove(app.evq, app.evq + 1, (size_t)(app.evq_n - 1) * sizeof app.evq[0]);
+		app.evq_n--;
+	}
+	if (sess_authed(&app.sess)) {
+		if (app.status_sub && now - app.t_status >= 1000) {
+			app.t_status = now;
+			uint8_t st[64];
+			app_status(st);
+			sess_notify(&app.sess, T_N_STATUS, st, 64);
+		}
+		uint8_t rec[136];
+		int k = canmon_records(&app.can, now, rec);
+		if (k > 0) sess_notify(&app.sess, T_N_CAN_RECORDS, rec, (size_t)k);
+	}
+	/* watchdog: only if the 1 kHz tick (timer + ADC + motor) ran since the last feed */
+	if (app.ticks != app.ticks_seen) { app.ticks_seen = app.ticks; hw_feed_wdt(); }
+	struct handoff *h = hw_handoff();
+	if (!app.healthy_done && now - app.t_boot >= APP_HEALTHY_MS) {
+		app.healthy_done = 1;
+		h->wdt_resets = 0;
+	}
+	h->last_state_l = app.motor.s[0].st;
+	h->last_state_r = app.motor.s[1].st;
+	if (!app.confirmed && now - app.t_boot >= APP_UNCONFIRMED_REBOOT_MS && app.action == ACT_NONE) {
+		app.action = ACT_REBOOT;
+		app.action_at = now;
+	}
+	if (app.pulse_until && (int32_t)(now - app.pulse_until) >= 0) { app.pulse_until = 0; hw_ble_power(1); }
+	if (app.action != ACT_NONE && !relays_on() && hw_tx_idle() && now - app.action_at >= 300) {
+		if (app.action == ACT_DFU) h->request = 1;
+		hw_reset();
+	}
+	if (app_sleep_ok()) hw_sleep();   /* returns after a wake; the platform calls app_woke() */
+}

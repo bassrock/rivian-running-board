@@ -11,13 +11,30 @@ void motor_default_cfg(struct motor_cfg *c)
 		.silent_ms = 2000, .silent_open_retract_ms = 300000, .max_moves_per_min = 20, .auto_enabled = 1 };
 }
 
+void motor_clamp_cfg(struct motor_cfg *c)
+{
+	/* compiled hard limits: configuration can only tighten them */
+	if (c->max_run_ms > MAX_RUN_HARD) c->max_run_ms = MAX_RUN_HARD;
+	if (c->max_moves_per_min > 24) c->max_moves_per_min = 24;
+	if (c->oc_counts > 2300) c->oc_counts = 2300;
+	if (c->oc_hold_ms > 80) c->oc_hold_ms = 80;
+	if (c->oc_blank_ms > 800) c->oc_blank_ms = 800;
+	if (c->dead_ms < 200) c->dead_ms = 200;
+	if (c->dwell_ms > 10000) c->dwell_ms = 10000;
+}
+
 void motor_init(struct motor *m, const struct motor_cfg *c)
 {
 	memset(m, 0, sizeof(*m));
 	m->cfg = *c;
-	if (m->cfg.max_run_ms > MAX_RUN_HARD) m->cfg.max_run_ms = MAX_RUN_HARD;
-	if (m->cfg.max_moves_per_min > 24) m->cfg.max_moves_per_min = 24;
+	motor_clamp_cfg(&m->cfg);
 	for (int i = 0; i < 2; i++) { m->s[i].st = M_UNKNOWN; m->s[i].t_stop = 0; }
+}
+
+void motor_set_cfg(struct motor *m, const struct motor_cfg *c)
+{
+	m->cfg = *c;
+	motor_clamp_cfg(&m->cfg);
 }
 
 const char *mstate_name(uint8_t st)
@@ -122,9 +139,13 @@ static void step_side(struct motor *m, struct motor_in *in, int i)
 			else if (cmd == CMD_STOP) s->pending = COIL_OFF;
 			else if (s->pending) want = s->pending;
 			else if (autoable) {
-				if (door == DOOR_OPEN && (s->st == M_RETRACTED || (event && s->st != M_DEPLOYED)))
+				if (door == DOOR_OPEN && !in->no_deploy &&
+				    (s->st == M_RETRACTED || (event && s->st != M_DEPLOYED)))
 					want = COIL_DEPLOY;
-				else if (door == DOOR_CLOSED && s->st == M_DEPLOYED && now - s->t_deployed >= c->dwell_ms)
+				else if (in->force_retract && s->st == M_DEPLOYED)
+					want = COIL_RETRACT;
+				else if (door == DOOR_CLOSED && s->st == M_DEPLOYED && now - s->t_deployed >= c->dwell_ms &&
+					 now - s->t_notclosed >= c->retract_delay_ms)
 					want = COIL_RETRACT;
 				else if (door == DOOR_CLOSED && event && s->st == M_UNKNOWN)
 					want = COIL_RETRACT;
@@ -145,6 +166,7 @@ static void step_side(struct motor *m, struct motor_in *in, int i)
 	}
 	if (in->can_alive) { s->silent_handled = 0; s->silent_since = 0; }
 	if (door != DOOR_INVALID) s->last_door = door;
+	if (door != DOOR_CLOSED) s->t_notclosed = now;
 }
 
 void motor_step(struct motor *m, struct motor_in *in)
