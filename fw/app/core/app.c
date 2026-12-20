@@ -120,6 +120,7 @@ void app_status(uint8_t o[64])
 	wr32(o + 50, app.boot.fw_version);
 	wr32(o + 54, ev_head());
 	o[58] = app.cfg[CO_BITRATE];
+	o[13] = adc_restarts;
 }
 
 /* ------------------------------------------------------------------ protocol */
@@ -362,7 +363,7 @@ void app_init(const struct app_boot *b, uint32_t now)
 {
 	memset(&app, 0, sizeof app);
 	app.boot = *b;
-	app.now = app.t_boot = app.sleep_timer_base = now;
+	app.now = app.t_boot = app.sleep_timer_base = app.t_ticks_seen = now;
 	app.supply_dv = 0;
 	app.prov = prov_get();
 	if (app.prov) { app.motor_reverse = app.prov->motor_reverse ? 1 : 0; app.swap_sides = app.prov->swap_sides ? 1 : 0; }
@@ -653,6 +654,7 @@ void app_wake_begin(uint32_t now)
 void app_woke(uint32_t now, uint8_t src)
 {
 	app.now = now;
+	app.t_ticks_seen = now;
 	app.sleep_timer_base = now;
 	app.wakes++;
 	app.wake_src = src;
@@ -685,7 +687,8 @@ void app_poll(uint32_t now)
 		if (k > 0) sess_notify(&app.sess, T_N_CAN_RECORDS, rec, (size_t)k);
 	}
 	/* watchdog: only if the 1 kHz tick (timer + ADC + motor) ran since the last feed */
-	if (app.ticks != app.ticks_seen) { app.ticks_seen = app.ticks; hw_feed_wdt(); }
+	if (app.ticks != app.ticks_seen) { app.ticks_seen = app.ticks; app.t_ticks_seen = now; hw_feed_wdt(); }
+	else if (now - app.t_ticks_seen >= 50) { app.t_ticks_seen = now; hw_tick_stalled(); }
 	struct handoff *h = hw_handoff();
 	if (!app.healthy_done && now - app.t_boot >= APP_HEALTHY_MS) {
 		app.healthy_done = 1;

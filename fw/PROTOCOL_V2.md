@@ -150,7 +150,7 @@ run to the end of the payload).
 10 u8  fault_r
 11 u8  end_l                last stop reason: 0 none,1 timer,2 overcurrent,3 stop,4 inhibit,5 reverse
 12 u8  end_r
-13 u8  reserved
+13 u8  adc_restarts         times the ADC/timer/DMA chain had to be restarted since boot (sat 255; diagnostics)
 14 u16 supply_dv            (decivolts)
 16 i8  temp_c
 17 u8  reserved
@@ -372,3 +372,4 @@ encodes `wt1:<serial>:<key hex>`. A serial is 1–16 printable ASCII characters 
   longest silent, stale episodes per rule); CAN_SNAPSHOT black box (rolling from boot, automatic freeze,
   op 3 clear, 10-byte status with reason/trigger index/age); `silent_open_retract_s` default 1800, range 0 or
   300..7200 (0 = never); options bit1 (bench sleep); handoff bytes 10-11 = last door value per side.
+- 2026-12-19 bench: STATUS byte 13 = `adc_restarts` (was reserved).

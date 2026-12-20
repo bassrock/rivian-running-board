@@ -164,7 +164,7 @@ void sys_tick_handler(void) { plat_ms++; }
 
 /* ------------------------------------------------------------------ ADC: TIM3 TRGO 1 kHz -> scan -> DMA */
 
-static void adc_init(void)
+static void adc_init_once(void)
 {
 	RCC_APB2ENR |= RCC_APB2ENR_ADC1EN;
 	RCC_APB1ENR |= RCC_APB1ENR_TIM3EN;
@@ -207,6 +207,36 @@ static void adc_stop(void)
 	nvic_disable_irq(NVIC_DMA1_CHANNEL1_IRQ);
 	DMA1_CCR1 = 0;
 	ADC1_CR2 = 0;
+}
+
+/* Bench finding: on this GD32 the TIM3-triggered scan sometimes never starts after a reset (ADC_SR.STRT stays
+ * 0 with TIM3 running and the ADC configured), so the 1 kHz tick never runs, the watchdog is never fed and
+ * the IWDG resets the chip ~1 s after boot (and an unconfirmed image loses a try). So: start, check that a
+ * regular conversion started within ~3 timer periods, else stop and start again. */
+uint8_t adc_restarts;
+static void adc_init(void)
+{
+	for (int attempt = 0; attempt < 8; attempt++) {
+		adc_init_once();
+		uint16_t prev = (uint16_t)TIM3_CNT;
+		int wraps = 0;
+		for (uint32_t n = 0; n < 2000000 && wraps < 3; n++) {
+			uint16_t c = (uint16_t)TIM3_CNT;
+			if (c < prev) wraps++;
+			prev = c;
+		}
+		if (ADC1_SR & ADC_SR_STRT) return;
+		adc_stop();
+		if (adc_restarts < 0xFF) adc_restarts++;
+	}
+}
+
+/* main loop: the tick stalled for 50 ms although the ADC chain should run: restart it */
+void hw_tick_stalled(void)
+{
+	adc_stop();
+	if (adc_restarts < 0xFF) adc_restarts++;
+	adc_init();
 }
 
 void dma1_channel1_isr(void)

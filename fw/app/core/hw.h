@@ -17,6 +17,8 @@ void hw_can_config(uint8_t bitrate_idx, const uint16_t *ids, int n);   /* FIFO0 
 void hw_can_errors(uint8_t *rec, uint8_t *tec, uint8_t *lec);
 uint32_t hw_entropy(void);               /* timer + ADC noise */
 void hw_feed_wdt(void);
+void hw_tick_stalled(void);              /* the 1 kHz tick did not run for 50 ms: restart the ADC chain */
+extern uint8_t adc_restarts;             /* times the ADC/timer/DMA chain had to be restarted */
 /* Enter STOP until a wake source (PA0, CAN RX edge); the platform feeds the watchdog from RTC alarms.
  * Returns after wake with clocks and peripherals restored. */
 void hw_sleep(void);

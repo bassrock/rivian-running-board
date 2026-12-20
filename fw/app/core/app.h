@@ -48,7 +48,7 @@ struct app {
 	uint32_t supply_acc, supply_n;
 	uint16_t supply_dv;
 	int8_t temp_c;
-	uint32_t ticks, ticks_seen;
+	uint32_t ticks, ticks_seen, t_ticks_seen;
 	/* main loop state */
 	uint32_t now, t_boot, t_last_poll10, t_status, pb0_low_since, sleep_timer_base;
 	uint8_t inhibit_pb0, can_alive, prev_can_alive, status_sub, confirmed, healthy_done;

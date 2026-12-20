@@ -43,6 +43,8 @@ void hw_can_errors(uint8_t *rec, uint8_t *tec, uint8_t *lec) { *rec = hwh.rec; *
 uint32_t hw_entropy(void) { return (uint32_t)rand(); }
 void hw_feed_wdt(void) { hwh.feeds++; }
 void hw_sleep(void) { hwh.sleep_req = 1; }
+uint8_t adc_restarts;
+void hw_tick_stalled(void) { adc_restarts++; }
 struct handoff *hw_handoff(void) { return &hwh.handoff; }
 uint32_t hw_irq_save(void) { return 0; }
 void hw_irq_restore(uint32_t s) { (void)s; }
