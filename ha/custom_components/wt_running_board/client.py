@@ -1,4 +1,4 @@
-# Vendored from tools/wtctl/wtctl/client.py by tools/sync_ha_protocol.sh (repo rev 6d8190d).
+# Vendored from tools/wtctl/wtctl/client.py by tools/sync_ha_protocol.sh (repo rev cad2b52).
 # Do not edit here: change the source and re-run the script.
 """High-level async client for the WT protocol v2.
 
@@ -633,19 +633,29 @@ class WTClient:
             idx = r.index + len(r.records)
         return out
 
-    async def wake_timeline(self, index: int = 0) -> p.WakeTimeline:
-        """A recorded bus wake-up (0 latest, 1 previous), all entries (fw 1.0.5)."""
-        r = await self.request(MsgType.WAKE_TIMELINE, p.WakeTimelineReq(index, 0))
+    async def _timeline_section(self, index: int, section: int) -> tuple[p.WakeTimeline, list[p.TimelineEntry]]:
+        r = await self.request(MsgType.WAKE_TIMELINE, p.WakeTimelineReq(index, 0, section))
         assert isinstance(r, p.WakeTimeline)
         ents = list(r.entries)
         while r.valid and r.entries and len(ents) < r.n:
-            r2 = await self.request(MsgType.WAKE_TIMELINE, p.WakeTimelineReq(index, len(ents)))
+            r2 = await self.request(MsgType.WAKE_TIMELINE, p.WakeTimelineReq(index, len(ents), section))
             assert isinstance(r2, p.WakeTimeline)
             if not r2.entries:
                 break
             ents += r2.entries
+        return r, ents
+
+    async def wake_timeline(self, index: int = 0, raw: bool = False) -> p.WakeTimeline:
+        """A recorded bus wake-up (0 latest, 1 previous), all entries (fw 1.0.5). With `raw` (fw 1.0.6, latest
+        only) also the door frames with the decoder's verdict and the data changes on the watched IDs."""
+        r, ents = await self._timeline_section(index, 0)
         r.entries = ents
         r.first = 0
+        if raw and index == 0 and r.valid:
+            _, df = await self._timeline_section(index, 1)
+            _, ch = await self._timeline_section(index, 2)
+            r.door_frames = [p.DoorFrameEntry.from_entry(e) for e in df]
+            r.changes = ch
         return r
 
     # ------------------------------------------------------------------ OTA

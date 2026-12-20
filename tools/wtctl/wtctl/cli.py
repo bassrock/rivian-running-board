@@ -284,7 +284,7 @@ async def cmd_can(args: argparse.Namespace) -> None:
         elif args.action == "timeline":
             out_rows, texts = [], []
             for idx in ([args.index] if args.index is not None else [0, 1]):
-                tl = await c.wake_timeline(idx)
+                tl = await c.wake_timeline(idx, raw=args.raw)
                 out_rows.append(timeline_rows(tl))
                 texts.append(timeline_text(tl))
             _out(args, out_rows, "\n\n".join(texts))
@@ -318,7 +318,17 @@ def timeline_rows(tl: p.WakeTimeline) -> dict[str, Any]:
         "doors": {n: p.DoorState((tl.door_vals >> (6 - 2 * i)) & 3).name if ((tl.door_vals >> (6 - 2 * i)) & 3) in (0, 1, 2) else "?"
                   for i, n in enumerate(p.DOOR_NAMES)},
         "ids": [{"id": f"0x{e.id:03x}", "dt_ms": e.dt_ms, "dlc": e.dlc, "data": _can_hex(e.data)} for e in tl.entries],
-    }
+    } | ({
+        "door_frames": [{"dt_ms": f.dt_ms, "verdict": p.df_flags_str(f.flags), "flags": f.flags,
+                         "fields": _tl_fields(f.vals), "dlc": f.dlc, "data": _can_hex(f.data)} for f in tl.door_frames],
+        "changes": [{"id": f"0x{e.id:03x}", "dt_ms": e.dt_ms, "dlc": e.dlc, "data": _can_hex(e.data)}
+                    for e in tl.changes],
+    } if tl.door_frames or tl.changes else {})
+
+
+def _tl_fields(vals: int) -> str:
+    names = {0: "-", 1: "open", 2: "closed", 3: "?"}
+    return " ".join(f"{n}={names[(vals >> (6 - 2 * i)) & 3]}" for i, n in enumerate(p.DOOR_NAMES))
 
 
 def timeline_text(tl: p.WakeTimeline) -> str:
@@ -335,6 +345,15 @@ def timeline_text(tl: p.WakeTimeline) -> str:
     for e in tl.entries:
         dt = f"{e.dt_ms:>6} ms" if e.dt_ms != 0xFFFF else " later   "
         lines.append(f"  {dt}  0x{e.id:03x}  [{e.dlc}] {_can_hex(e.data)}")
+    if tl.door_frames:
+        lines.append(f"  door frames ({len(tl.door_frames)}, decoder verdict, field decode of this frame):")
+        for f in tl.door_frames:
+            lines.append(f"  {f.dt_ms:>6} ms  [{f.dlc}] {_can_hex(f.data):<23}  {p.df_flags_str(f.flags):<22}"
+                         f" {_tl_fields(f.vals)}")
+    if tl.changes:
+        lines.append(f"  changes on watched IDs, first 3 s ({len(tl.changes)}):")
+        for e in tl.changes:
+            lines.append(f"  {e.dt_ms:>6} ms  0x{e.id:03x}  [{e.dlc}] {_can_hex(e.data)}")
     return "\n".join(lines)
 
 
@@ -486,6 +505,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--status", action="store_true", help="snapshot: only show the black-box state")
     s.add_argument("--clear", action="store_true", help="snapshot: drop the capture, back to the rolling black box")
     s.add_argument("--index", type=int, choices=[0, 1], help="timeline: 0 latest, 1 previous (default both)")
+    s.add_argument("--raw", action="store_true",
+                   help="timeline: also the raw door frames with the decoder's verdict and the changes on the"
+                        " watched IDs (fw 1.0.6, latest timeline)")
     s.set_defaults(func=cmd_can)
 
     sub.add_parser("health", help="CAN bus health").set_defaults(func=cmd_health)

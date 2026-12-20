@@ -466,6 +466,23 @@ def test_wake_timeline_roundtrip():
     d = p.decode_response(p.MsgType.WAKE_TIMELINE, raw)
     assert d == tl
     assert p.WakeTimelineReq(1, 9).encode() == b"\x01\x09"
+    assert p.WakeTimelineReq(0, 9, 1).encode() == b"\x00\x09\x01"
+    assert p.WakeTimelineReq.decode(b"\x00\x09\x02") == p.WakeTimelineReq(0, 9, 2)
+    # section 1: door frame entries share the 13-byte slot
+    df = p.DoorFrameEntry(298, p.DF_MATCH | p.DF_CSUM_OK | p.DF_CTR_OK | p.DF_ACCEPTED | p.DF_GAP_RESET, 0, 8,
+                          bytes([0x11, 0x03, 0, 0, 0, 0, 0, 0]))
+    sec1 = p.WakeTimeline(0, 1, 1, 1, 5, 298, 1698, 0x9A, 0x96, 0, [df.to_entry()]).encode()
+    assert sec1[16:18] == (298).to_bytes(2, "little") and sec1[18] == df.flags and sec1[19] == 0
+    back = p.DoorFrameEntry.from_entry(p.decode_response(p.MsgType.WAKE_TIMELINE, sec1).entries[0])
+    assert back == df
+    assert p.df_flags_str(df.flags) == "accepted, gap reset"
+    assert p.df_flags_str(p.DF_MATCH) == "BAD CHECKSUM"
+    assert p.df_flags_str(p.DF_MATCH | p.DF_CSUM_OK) == "COUNTER REPEAT"
+    rec16 = p.LogRecord.decode(bytes(16))
+    rec16.type, rec16.side, rec16.a, rec16.b = 16, 29, 12 | 1 << 6 | 1 << 11, 298 | 0x1F << 16
+    d16 = rec16.details()
+    assert (d16["before_valid_field_invalid"], d16["before_valid_counter_repeat"], d16["before_valid_bad_checksum"]) == (12, 1, 1)
+    assert "12 field invalid" in rec16.describe() and "byte2 00" in rec16.describe()
     rec = p.LogRecord.decode(bytes(16))
     rec.type, rec.side, rec.a, rec.b = 14, 3, 900, 1 | (0x5A << 8) | (800 << 16)
     assert "first door frame 800 ms" in rec.describe()

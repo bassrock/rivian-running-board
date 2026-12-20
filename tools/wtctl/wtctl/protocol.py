@@ -203,6 +203,7 @@ EVENT_TYPES = {
     13: "SNAPSHOT",
     14: "TIMELINE",
     15: "TIMELINE_ID",
+    16: "TIMELINE_DOOR",
 }
 
 # MOVE_START b: why the move started
@@ -739,6 +740,17 @@ class LogRecord(Msg):
         if t == 15:
             return {"index": self.side, "id": self.a, "dt_ms": self.b & 0xFFFF,
                     "data01": [(self.b >> 16) & 0xFF, (self.b >> 24) & 0xFF]}
+        if t == 16:
+            none = (self.b & 0xFFFF) == 0xFFFF
+            return {
+                "door_frames": self.side,
+                "before_valid_field_invalid": self.a & 0x3F,
+                "before_valid_counter_repeat": (self.a >> 6) & 0x1F,
+                "before_valid_bad_checksum": (self.a >> 11) & 0x1F,
+                "first_dt_ms": None if none else self.b & 0xFFFF,
+                "first_flags": None if none else df_flags_str((self.b >> 16) & 0xFF),
+                "first_byte2": None if none else (self.b >> 24) & 0xFF,
+            }
         return {}
 
     def describe(self) -> str:
@@ -794,6 +806,13 @@ class LogRecord(Msg):
         if t == 15:
             return (f"  timeline #{self.side}: 0x{self.a:03x} at {self.b & 0xFFFF} ms,"
                     f" data {(self.b >> 16) & 0xFF:02x} {(self.b >> 24) & 0xFF:02x}")
+        if t == 16:
+            d = self.details()
+            first = ("none" if d["first_dt_ms"] is None else
+                     f"first at {d['first_dt_ms']} ms ({d['first_flags']}, byte2 {d['first_byte2']:02x})")
+            return (f"  timeline door frames: {self.side}, {first}; before the first valid reading:"
+                    f" {d['before_valid_field_invalid']} field invalid, {d['before_valid_counter_repeat']} counter"
+                    f" repeat, {d['before_valid_bad_checksum']} bad checksum")
         return f"type={t} side={self.side} a={self.a} b={self.b}"
 
 
@@ -1430,11 +1449,41 @@ class CanRecords(Msg):
 TL_TRIGGERS = {1: "first new frame", 2: "PA0 edge wake", 3: "CAN RX edge wake"}
 
 
+# WAKE_TIMELINE section 1 door-frame flags (fw 1.0.6)
+DF_MATCH, DF_CSUM_OK, DF_CTR_OK, DF_ACCEPTED, DF_GAP_RESET = 1, 2, 4, 8, 16
+TL_SECTIONS = {0: "ids", 1: "door frames", 2: "changes"}
+
+
+def df_flags_str(f: int) -> str:
+    """Decoder verdict of one door frame: the first failed check, else 'accepted' (+ 'gap reset')."""
+    if not f & DF_CSUM_OK:
+        s = "BAD CHECKSUM"
+    elif not f & DF_CTR_OK:
+        s = "COUNTER REPEAT"
+    elif f & DF_ACCEPTED:
+        s = "accepted"
+    else:
+        s = f"flags {f:02x}"
+    return s + (", gap reset" if f & DF_GAP_RESET else "")
+
+
 @dataclass
 class WakeTimelineReq(Msg):
     FMT: ClassVar[str] = "BB"
     index: int = 0  # 0 latest, 1 previous
     first: int = 0  # first entry to return
+    section: int = 0  # 0 IDs, 1 door frames, 2 watched-ID changes (fw 1.0.6; 0 is sent as the 1.0.5 2-byte form)
+
+    def encode(self) -> bytes:
+        if self.section:
+            return struct.pack("<BBB", self.index, self.first, self.section)
+        return struct.pack("<BB", self.index, self.first)
+
+    @classmethod
+    def decode(cls, payload: bytes) -> WakeTimelineReq:
+        if len(payload) not in (2, 3):
+            raise ProtocolError("WAKE_TIMELINE request: bad length")
+        return cls(*payload)
 
 
 @dataclass
@@ -1443,6 +1492,24 @@ class TimelineEntry:
     dt_ms: int  # ms from the timeline start (0xFFFF = later)
     dlc: int
     data: bytes
+
+
+@dataclass
+class DoorFrameEntry:
+    """WAKE_TIMELINE section 1: one door frame as received, with the decoder's verdict (fw 1.0.6)."""
+    dt_ms: int
+    flags: int  # DF_* bits
+    vals: int  # this frame's field decode, rules 0..3, 2 bits each (FL<<6): 0 invalid, 1 open, 2 closed
+    dlc: int
+    data: bytes
+
+    @classmethod
+    def from_entry(cls, e: TimelineEntry) -> DoorFrameEntry:
+        # same 13-byte slot: dt:u16, flags:u8, vals:u8, dlc, data8 vs id:u16, dt:u16, dlc, data8
+        return cls(e.id, e.dt_ms & 0xFF, e.dt_ms >> 8, e.dlc, e.data)
+
+    def to_entry(self) -> TimelineEntry:
+        return TimelineEntry(self.dt_ms, self.flags | self.vals << 8, self.dlc, self.data)
 
 
 @dataclass
@@ -1460,6 +1527,9 @@ class WakeTimeline(Msg):
     door_vals: int = 0  # rules 0..3, 2 bits each (FL<<6 | FR<<4 | RL<<2 | RR)
     first: int = 0
     entries: list[TimelineEntry] = field(default_factory=list)
+    # filled by the client for `raw` reads (sections 1 and 2, latest timeline only; fw 1.0.6)
+    door_frames: list[DoorFrameEntry] = field(default_factory=list)
+    changes: list[TimelineEntry] = field(default_factory=list)
 
     def encode(self) -> bytes:
         out = struct.pack("<BBBBIHHBBBB", self.index, self.valid, self.trigger, self.n, self.age_s,
